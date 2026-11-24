@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from copy import copy
 import json
 import math
 import os
@@ -107,6 +108,9 @@ class WorldNode(Node):
         self._last_mesh_path: Optional[Path] = None
         self._last_mesh_kind: str = ""
         self._mesh_staged_paths_by_kind: Dict[str, List[Path]] = {}
+        # Keep only the latest decoded scan and field preview. Restoring a scan
+        # can then reuse its geometry instead of recreating millions of messages.
+        self._ply_marker_cache: Dict[str, tuple] = {}
         self._control_paused = False
 
         period = float(self.get_parameter("poll_period_s").value)
@@ -449,13 +453,30 @@ class WorldNode(Node):
 
         self._refresh_mesh_accumulate_settings()
 
-        staged_path = self._stage_mesh_file(path, kind)
         marker_id = self._reserve_marker_id()
 
         if suffix == ".ply":
-            ply_marker, render_mode = self._build_ply_marker(
-                staged_path=staged_path, marker_id=marker_id, prefer_mesh=(kind == "mesh")
-            )
+            cache_key = self._ply_marker_cache_key(path, kind)
+            cached = self._ply_marker_cache.get(kind)
+            cache_hit = cached is not None and cached[0] == cache_key
+            if cache_hit:
+                _, template, render_mode, staged_path = cached
+                # Share immutable geometry arrays, but give each publication its
+                # own ID and header so accumulated markers remain independent.
+                ply_marker = copy(template)
+                ply_marker.header = copy(template.header)
+                ply_marker.header.stamp = self.get_clock().now().to_msg()
+                ply_marker.id = int(marker_id)
+            else:
+                # Release the previous cycle before allocating the next mesh.
+                self._ply_marker_cache.pop(kind, None)
+                cached = None
+                staged_path = self._stage_mesh_file(path, kind)
+                ply_marker, render_mode = self._build_ply_marker(
+                    staged_path=staged_path, marker_id=marker_id, prefer_mesh=(kind == "mesh")
+                )
+                if ply_marker is not None and cache_key == self._ply_marker_cache_key(path, kind):
+                    self._ply_marker_cache[kind] = (cache_key, ply_marker, render_mode, staged_path)
             if ply_marker is not None:
                 self._mesh_pub.publish(ply_marker)
                 if self._mesh_accumulate:
@@ -465,13 +486,16 @@ class WorldNode(Node):
                 self._last_mesh_kind = kind
                 self.get_logger().info(
                     f"Published world mesh ({kind}/{render_mode}): "
-                    f"source={path.resolve()} staged={staged_path}"
+                    f"source={path.resolve()} staged={staged_path} cached={cache_hit}"
                 )
                 return
 
             self.get_logger().warn(
                 f"PLY marker decode failed for {staged_path}; falling back to MESH_RESOURCE."
             )
+        else:
+            self._ply_marker_cache.pop(kind, None)
+            staged_path = self._stage_mesh_file(path, kind)
 
         marker = Marker()
         marker.header.frame_id = self._mesh_frame_id
@@ -502,6 +526,18 @@ class WorldNode(Node):
         self._last_mesh_kind = kind
         self.get_logger().info(
             f"Published world mesh ({kind}): source={path.resolve()} staged={staged_path}"
+        )
+
+    def _ply_marker_cache_key(self, path: Path, kind: str) -> tuple:
+        source = path.resolve()
+        stat = source.stat()
+        return (
+            str(source), stat.st_dev, stat.st_ino, stat.st_size,
+            stat.st_mtime_ns, stat.st_ctime_ns, kind,
+            self._mesh_frame_id, self._mesh_ns, tuple(self._mesh_rgba),
+            self._ply_marker_prefer_points, self._ply_marker_use_colors,
+            self._ply_marker_point_size, self._ply_marker_max_points,
+            self._ply_marker_max_triangles,
         )
 
     def _reserve_marker_id(self) -> int:

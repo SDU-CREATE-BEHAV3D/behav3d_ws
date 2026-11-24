@@ -13,7 +13,7 @@ print_yaml_and_scan_sequence:
     frame_id: world
     # Reload before each bead/scan and after their ENTER confirmations.
     # Group size edits apply to the next group; target file/frame need a restart.
-    points_per_cycle: 10  # Targets to print between scans.
+    points_per_cycle: 5  # Targets to print between scans.
     home_before: true
     home_after: true
     timeout_s: 0.0
