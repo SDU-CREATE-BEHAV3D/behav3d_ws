@@ -79,6 +79,10 @@ class GeometryFaultLoopTests(unittest.TestCase):
         node._load_configured_field_state = lambda rt: (str(output / "field.npz"), (0., 0., 0.), (0., 0., 0.))
         node._set_fields_node_candidate_params = lambda rt: None
 
+        displays = []
+        node.scan_session = SimpleNamespace(
+            request_world_mesh_display=lambda **kwargs: displays.append(kwargs) or {"ok": True})
+
         def dispatch(item, timeout_s=None):
             if item.kind == "generate_print_candidates":
                 generations.append(dict(item.payload))
@@ -92,7 +96,10 @@ class GeometryFaultLoopTests(unittest.TestCase):
                     rows.append(row)
                 destination.write_text(yaml.safe_dump({"segments" if segments else "targets": rows}))
                 originals.append((destination, destination.read_bytes()))
-                return dict(ok=True, metrics=dict(targets_yaml_path=str(destination), candidate_count=2))
+                return dict(ok=True, metrics=dict(targets_yaml_path=str(destination), candidate_count=2,
+                                                  debug_field_ply_path=str(destination.with_suffix('.ply'))))
+            if item.kind in ("preview_field_ply", "update_world_mesh"):
+                raise AssertionError("Visualization must not block the command queue")
             if item.kind == "input":
                 return dict(ok=True, metrics=dict(value="r" if request_rescan and not rescans else ""))
             return dict(ok=True, metrics={})
@@ -124,7 +131,8 @@ class GeometryFaultLoopTests(unittest.TestCase):
         for path, original in originals:
             self.assertEqual(path.read_bytes(), original)
         return SimpleNamespace(node=node, output=output, errors=errors, generations=generations,
-                               scans=scans, reconstructions=reconstructions, markers=markers, rescans=rescans)
+                               scans=scans, reconstructions=reconstructions, markers=markers, rescans=rescans,
+                               displays=displays)
 
     def manifest(self, result):
         return PrintSession.load_print_manifest(result.output)["cycles"]
@@ -159,6 +167,8 @@ class GeometryFaultLoopTests(unittest.TestCase):
         self.assertEqual(len(result.markers), 1)
         self.assertEqual(result.markers[0].color.a, 0.2)
         self.assertEqual(result.markers[0].header.frame_id, "world")
+        self.assertEqual(len(result.displays), 3)  # Resume scan, then one field per cycle.
+        self.assertEqual(sum(bool(r.get('mesh_path')) for r in result.displays), 1)
 
     def test_dot_mode_uses_the_same_fault_and_manifest(self):
         result = self.run_loop(segments=False)

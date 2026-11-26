@@ -560,6 +560,14 @@ class ScanSession(ControlAwareSession):
         )
         return self.run_scan_targets(targets=targets, capture_folder=capture_folder, **kwargs)
 
+    def request_world_mesh_display(self, **kwargs):
+        """Visualization is best effort and never gates scan/print execution."""
+        try:
+            return self.camera.request_world_mesh_display(**kwargs)
+        except Exception as exc:
+            self.node.get_logger().warn(f"[world_display] Display skipped: {exc}")
+            return {"ok": False, "stage": "display_skipped", "error": str(exc)}
+
     def run_reconstruction_for_scan(
         self,
         *,
@@ -675,20 +683,13 @@ class ScanSession(ControlAwareSession):
 
         mesh_res: dict[str, Any] = {}
         if update_world_mesh:
-            mesh_res = self.run_sync(
-                self.camera.update_world_mesh(
-                    use_latest=True,
-                    session_path=session_path,
-                    mesh_path=mesh_path,
-                    ply_path=rgb_ply_path,
-                    prefer=str(mesh_prefer),
-                    wait_timeout_s=float(mesh_update_wait_timeout_s),
-                    enqueue=False,
-                ),
-                timeout_s=float(mesh_update_request_timeout_s),
+            mesh_res = self.request_world_mesh_display(
+                session_path=session_path,
+                mesh_path=mesh_path,
+                ply_path=rgb_ply_path,
+                prefer=str(mesh_prefer),
+                wait_timeout_s=float(mesh_update_wait_timeout_s),
             )
-            if not mesh_res.get("ok", False):
-                return {"ok": False, "stage": "update_world_mesh", "error": mesh_res.get("error", "unknown")}
 
         return {
             "ok": True,

@@ -137,6 +137,32 @@ take longer to publish and render. If needed, starting the world node with a
 positive `ply_marker_max_triangles` applies display-only quadric simplification;
 the saved reconstruction remains unchanged. Keep zero for geometry comparisons.
 
+### Background RViz display
+
+Scan/print sequences request visualization without waiting for a service reply,
+mesh decoding, transport or RViz. Reconstruction output checks still complete
+before candidate generation; calculations use the full saved mesh. Display
+errors are warnings and do not abort printing.
+
+The world node defaults to `visualization_async: true`. Its single display
+worker keeps at most one pending scan and one pending field; newer requests
+replace older ones, including canceling obsolete publication. Request success
+means queued, not already visible. File freshness is measured from receipt of
+the request, not from the later worker start time.
+
+Scan and field use fixed marker IDs with separate transient-local publishers
+on `/visualization_marker`, so reconnecting RViz receives both latest layers.
+Showing the field does not rebuild or resend the scan. The asynchronous mode
+retains these two layers instead of a history of cycles; legacy accumulation
+and synchronous service completion remain available with
+`visualization_async: false` on the world node. Sequence requests themselves
+remain nonblocking in either mode. The legacy field-loop restore-mesh flag is
+no longer needed: both layers remain present independently.
+
+This keeps the existing triangle surface, resolution and RGB colors. It removes
+visualization from the sequence's wait path; it does not shrink the message or
+eliminate the time RViz needs to display the first mesh.
+
 ### Detached-fragment cleanup
 
 The mesh export removes disconnected components with fewer than 100 triangles

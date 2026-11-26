@@ -80,6 +80,7 @@ def world(monkeypatch, tmp_path):
     node._mesh_stage_keep = 20
     node._mesh_stage_dir = tmp_path / 'staged'
     node._mesh_pub = Mock()
+    node._display_publishers = {'scan': Mock(), 'field': Mock()}
     node._refresh_mesh_accumulate_settings = Mock()
     node._ply_marker_max_triangles = 0
     node._ply_marker_use_colors = True
@@ -224,3 +225,24 @@ def test_new_cycle_replaces_cached_scan_and_keeps_only_one_entry_per_kind(world,
     assert set(world._ply_marker_cache) == {'mesh', 'ply'}
     assert world._mesh_pub.publish.call_args.args[0].points is not first.points
     assert world._ply_marker_cache['mesh'][0][0] == str(other_path.resolve())
+
+
+def test_async_layers_use_stable_ids_and_independent_retained_writers(world, colored_ply):
+    path, _ = colored_ply
+    world._publish_mesh(path, 'mesh', display_slot='scan')
+    world._publish_mesh(path, 'ply', display_slot='field')
+    world._publish_mesh(path, 'mesh', display_slot='scan')
+    scan = world._display_publishers['scan']
+    field = world._display_publishers['field']
+    assert scan.publish.call_count == 2
+    assert field.publish.call_count == 1  # Scan replacement leaves the field intact.
+    assert scan.publish.call_args.args[0].id == 0
+    assert field.publish.call_args.args[0].id == 1
+    assert all(call.args[0].action == 0 for pub in (scan, field) for call in pub.publish.call_args_list)
+    world._mesh_pub.publish.assert_not_called()  # No shared DELETE can replace the retained state.
+
+
+def test_superseded_mesh_never_reaches_rviz(world, colored_ply):
+    path, _ = colored_ply
+    assert not world._publish_mesh(path, 'mesh', display_slot='scan', is_current=lambda: False)
+    world._display_publishers['scan'].publish.assert_not_called()

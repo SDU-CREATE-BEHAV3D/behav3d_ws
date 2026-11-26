@@ -202,27 +202,10 @@ class PrintFieldOrientedSequenceV2Node(Node):
                 ).strip()
 
                 if mesh_path:
-                    mesh_res = self.session.run_sync(
-                        self.session.camera.update_world_mesh(
-                            use_latest=False,
-                            session_path=rt.candidate_session_path or rt.field_session_path or run_session_arg,
-                            mesh_path=mesh_path,
-                            ply_path="",
-                            prefer="mesh",
-                            wait_timeout_s=rt.mesh_update_wait_timeout_s,
-                            enqueue=False,
-                        ),
-                        timeout_s=rt.mesh_update_request_timeout_s,
-                    )
-                    if not mesh_res.get("ok", False):
-                        raise RuntimeError(
-                            f"update_world_mesh(resume_scan_mesh) failed: {mesh_res.get('error')}"
-                        )
-                    published_path = str(mesh_res.get("metrics", {}).get("published_path", "")).strip()
-                    published_kind = str(mesh_res.get("metrics", {}).get("published_kind", "")).strip()
-                    log.info(
-                        f"[print_field_oriented] Resume scan mesh published in RViz ({published_kind}): "
-                        f"{published_path}"
+                    self.scan_session.request_world_mesh_display(
+                        session_path=rt.candidate_session_path or rt.field_session_path or run_session_arg,
+                        mesh_path=mesh_path, prefer="mesh",
+                        wait_timeout_s=rt.mesh_update_wait_timeout_s,
                     )
                     if not self._wait_if_control_paused("after resume scan mesh publish"):
                         return
@@ -451,26 +434,10 @@ class PrintFieldOrientedSequenceV2Node(Node):
 
                     debug_field_ply_path = str(metrics.get("debug_field_ply_path", "")).strip()
                     if debug_field_ply_path:
-                        field_vis_res = self.session.run_sync(
-                            self.session.camera.update_world_mesh(
-                                use_latest=False,
-                                session_path=rt.field_session_path or run_session_arg,
-                                mesh_path="",
-                                ply_path=debug_field_ply_path,
-                                prefer="ply",
-                                wait_timeout_s=rt.mesh_update_wait_timeout_s,
-                                enqueue=False,
-                            ),
-                            timeout_s=rt.mesh_update_request_timeout_s,
-                        )
-                        if not field_vis_res.get("ok", False):
-                            raise RuntimeError(
-                                f"update_world_mesh(field_ply) failed: {field_vis_res.get('error')}"
-                            )
-                        field_vis_path = str(field_vis_res.get("metrics", {}).get("published_path", "")).strip()
-                        field_vis_kind = str(field_vis_res.get("metrics", {}).get("published_kind", "")).strip()
-                        log.info(
-                            f"[print_field_oriented] Field PLY published in RViz ({field_vis_kind}): {field_vis_path}"
+                        self.scan_session.request_world_mesh_display(
+                            session_path=rt.field_session_path or run_session_arg,
+                            ply_path=debug_field_ply_path, prefer="ply",
+                            wait_timeout_s=rt.mesh_update_wait_timeout_s,
                         )
                         if not self._wait_if_control_paused("after field PLY publish"):
                             return
@@ -653,46 +620,11 @@ class PrintFieldOrientedSequenceV2Node(Node):
                 if rt.candidate_visualize_field_ply:
                     cycle_field_ply = str(cand_metrics.get("debug_field_ply_path", "")).strip()
                     if cycle_field_ply:
-                        cycle_vis_res = self.session.run_sync(
-                            self.session.camera.preview_field_ply(
-                                use_latest=False,
-                                session_path=rt.candidate_session_path or run_session_arg,
-                                field_ply_path=cycle_field_ply,
-                                restore_mesh_path=(
-                                    scan_mesh_for_candidates if rt.candidate_restore_scan_mesh_after_field_ply else ""
-                                ),
-                                wait_timeout_s=rt.mesh_update_wait_timeout_s,
-                                enqueue=False,
-                            ),
-                            timeout_s=rt.mesh_update_request_timeout_s,
+                        self.scan_session.request_world_mesh_display(
+                            session_path=rt.candidate_session_path or run_session_arg,
+                            ply_path=cycle_field_ply, prefer="ply",
+                            wait_timeout_s=rt.mesh_update_wait_timeout_s,
                         )
-                        if not cycle_vis_res.get("ok", False):
-                            raise RuntimeError(
-                                f"preview_field_ply failed: {cycle_vis_res.get('error')}"
-                            )
-
-                        cycle_vis_path = str(
-                            cycle_vis_res.get("metrics", {}).get("field_ply_published_path", "")
-                        ).strip()
-                        cycle_vis_kind = str(
-                            cycle_vis_res.get("metrics", {}).get("field_ply_published_kind", "ply")
-                        ).strip()
-                        log.info(
-                            f"[print_field_oriented] Cycle field PLY published in RViz ({cycle_vis_kind}): "
-                            f"{cycle_vis_path}"
-                        )
-
-                        if rt.candidate_restore_scan_mesh_after_field_ply and scan_mesh_for_candidates:
-                            restored_path = str(
-                                cycle_vis_res.get("metrics", {}).get("restore_mesh_published_path", "")
-                            ).strip()
-                            restored_kind = str(
-                                cycle_vis_res.get("metrics", {}).get("restore_mesh_published_kind", "mesh")
-                            ).strip()
-                            log.info(
-                                f"[print_field_oriented] Scan mesh restored in RViz ({restored_kind}): "
-                                f"{restored_path}"
-                            )
 
                 if rt.candidate_publish_markers and preview_targets:
                     marker_res = self.session.run_sync(

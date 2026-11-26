@@ -38,7 +38,6 @@ SCAN_EEF_LINK = "femto_color_optical_calib"
 SCAN_MOTION = "LIN"
 
 CANDIDATE_VISUALIZE_FIELD_PLY = True
-CANDIDATE_RESTORE_SCAN_MESH_AFTER_FIELD_PLY = True
 CANDIDATE_PUBLISH_MARKERS = True
 CANDIDATE_MARKER_AXIS_LENGTH = 0.05
 CANDIDATE_MARKER_AXIS_RADIUS = 0.003
@@ -147,22 +146,11 @@ class GeometryRepresentationScanPrintLoopNode(Node):
 
             mesh_path = str(rt.resume_scan_mesh_path).strip()
             if mesh_path:
-                mesh_res = self.session.run_sync(
-                    self.session.camera.update_world_mesh(
-                        use_latest=False,
-                        session_path=rt.candidate_session_path or run_session_arg,
-                        mesh_path=mesh_path,
-                        ply_path="",
-                        prefer="mesh",
-                        wait_timeout_s=rt.mesh_update_wait_timeout_s,
-                        enqueue=False,
-                    ),
-                    timeout_s=rt.mesh_update_request_timeout_s,
+                self.scan_session.request_world_mesh_display(
+                    session_path=rt.candidate_session_path or run_session_arg,
+                    mesh_path=mesh_path, prefer="mesh",
+                    wait_timeout_s=rt.mesh_update_wait_timeout_s,
                 )
-                if not mesh_res.get("ok", False):
-                    raise RuntimeError(
-                        f"update_world_mesh(resume_scan_mesh) failed: {mesh_res.get('error')}"
-                    )
                 if not self._wait_if_control_paused("after resume scan mesh publish"):
                     return
 
@@ -394,53 +382,11 @@ class GeometryRepresentationScanPrintLoopNode(Node):
                 if CANDIDATE_VISUALIZE_FIELD_PLY:
                     cycle_field_ply = str(cand_metrics.get("debug_field_ply_path", "")).strip()
                     if cycle_field_ply:
-                        cycle_vis_res = self.session.run_sync(
-                            self.session.camera.preview_field_ply(
-                                use_latest=False,
-                                session_path=rt.candidate_session_path or run_session_arg,
-                                field_ply_path=cycle_field_ply,
-                                restore_mesh_path=(
-                                    mesh_path
-                                    if CANDIDATE_RESTORE_SCAN_MESH_AFTER_FIELD_PLY
-                                    else ""
-                                ),
-                                wait_timeout_s=rt.mesh_update_wait_timeout_s,
-                                enqueue=False,
-                            ),
-                            timeout_s=rt.mesh_update_request_timeout_s,
+                        self.scan_session.request_world_mesh_display(
+                            session_path=rt.candidate_session_path or run_session_arg,
+                            ply_path=cycle_field_ply, prefer="ply",
+                            wait_timeout_s=rt.mesh_update_wait_timeout_s,
                         )
-                        if not cycle_vis_res.get("ok", False):
-                            raise RuntimeError(
-                                f"preview_field_ply failed: {cycle_vis_res.get('error')}"
-                            )
-
-                        cycle_vis_metrics = cycle_vis_res.get("metrics", {})
-                        cycle_vis_path = str(
-                            cycle_vis_metrics.get("field_ply_published_path", "")
-                        ).strip()
-                        cycle_vis_kind = str(
-                            cycle_vis_metrics.get("field_ply_published_kind", "ply")
-                        ).strip()
-                        log.info(
-                            "[geometry_representation_scan_print_loop] "
-                            f"Cycle field PLY published in RViz ({cycle_vis_kind}): "
-                            f"{cycle_vis_path}"
-                        )
-
-                        if CANDIDATE_RESTORE_SCAN_MESH_AFTER_FIELD_PLY and mesh_path:
-                            restored_path = str(
-                                cycle_vis_metrics.get("restore_mesh_published_path", "")
-                            ).strip()
-                            restored_kind = str(
-                                cycle_vis_metrics.get(
-                                    "restore_mesh_published_kind", "mesh"
-                                )
-                            ).strip()
-                            log.info(
-                                "[geometry_representation_scan_print_loop] "
-                                f"Scan mesh restored in RViz ({restored_kind}): "
-                                f"{restored_path}"
-                            )
 
                 if CANDIDATE_PUBLISH_MARKERS and preview_targets:
                     marker_res = self.session.run_sync(
