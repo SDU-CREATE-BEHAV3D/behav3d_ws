@@ -210,9 +210,10 @@ class PrintSession(YamlSession):
             return Path(session_root) / text[len("@session/"):]
         return Path(text).expanduser().resolve()
 
-    def material_steps(self, nominal_steps, target):
+    def material_steps(self, nominal_steps, target, *, bead_offset=0):
         region = getattr(self, "fault_session", None)
-        return int(nominal_steps) if region is None else region.material_steps(nominal_steps, target)
+        return int(nominal_steps) if region is None else region.material_steps(
+            nominal_steps, target, bead_offset=bead_offset)
 
     @contextmanager
     def track_bead(self, **details):
@@ -306,7 +307,8 @@ class PrintSession(YamlSession):
             for i, volume in enumerate(volume_list)
         ]
         nominal_steps = bead_steps.copy()
-        bead_steps = [self.material_steps(steps, target) for steps, target in zip(bead_steps, target_list)]
+        bead_steps = [self.material_steps(steps, target, bead_offset=i)
+                      for i, (steps, target) in enumerate(zip(bead_steps, target_list))]
         if target_indices is not None and len(target_indices) != len(target_list):
             raise ValueError("target_indices length must match targets")
         stopped = False
@@ -732,7 +734,7 @@ class PrintSession(YamlSession):
         )
         retract_steps = int(post_segment_retract_steps) if retract_enabled else 0
         extrusion_requests: list[dict] = []
-        for seg in segment_list:
+        for pos, seg in enumerate(segment_list):
             material_steps = (
                 int(segment_steps)
                 if seg.volume_mm3 is None
@@ -742,7 +744,7 @@ class PrintSession(YamlSession):
                 )
             )
             nominal_steps = material_steps
-            material_steps = self.material_steps(material_steps, seg.end)
+            material_steps = self.material_steps(material_steps, seg.end, bead_offset=pos)
             nominal_forward_steps = compensated_forward_steps(nominal_steps, retract_steps=retract_steps)
             forward_steps = compensated_forward_steps(
                 material_steps,
@@ -1530,6 +1532,9 @@ class _BeadAttempt:
                            net_volume_mm3=0.0, volume_mm3=0.0, extruded=False, status="attempted")
         if start is not None:
             self.record["start"] = _pose_record(start)
+        begin_bead = getattr(getattr(session, "fault_session", None), "begin_bead", None)
+        if begin_bead is not None:
+            self.record.update(begin_bead())
         self.persist()
 
     def persist(self):

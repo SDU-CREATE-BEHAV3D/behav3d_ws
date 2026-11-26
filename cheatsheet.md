@@ -113,3 +113,6 @@ python3 /home/lab/behav3d_ws/src/behav3d_py/behav3d_py/scalar_field/field_state_
 ```bash
   ros2 service call /capture behav3d_interfaces/srv/Capture "{do_rgb: true, do_depth: true, do_ir: true, do_pose: true, set_folder: true, folder: '/home/lab/behav3d_ws/captures/test_capture'}"
 ```
+
+
+  ros2 service call /capture behav3d_interfaces/srv/Capture "{do_rgb: true, do_depth: true, do_ir: true, do_pose: true, set_folder: true, folder: '/home/lab/behav3d_ws/captures/scan_test'}"

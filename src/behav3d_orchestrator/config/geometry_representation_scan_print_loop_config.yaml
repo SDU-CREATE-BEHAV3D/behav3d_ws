@@ -5,7 +5,7 @@ geometry_representation_scan_print_loop:
     home_after: false
     timeout_s: 0.0
     debug_mode: false
-    prompt_before_print: false
+    prompt_before_print: true
     prompt_before_scan: false
     enable_scan: true
     # Read-only phi-contour/target offset estimation between consecutive cycles.
@@ -68,14 +68,14 @@ geometry_representation_scan_print_loop:
     #   abs_scan_z = highest_generated_target_z + grid_z_off
     #   applied z_off = abs_scan_z - grid_center_z
     # Before any printed target exists, it falls back to grid_center_z + grid_z_off.
-    grid_width: 0.30
-    grid_height: 0.30
+    grid_width: 0.40
+    grid_height: 0.40
     grid_center_x: 0.00
     grid_center_y: 0.83
     grid_center_z: -0.05
     grid_z_off: 0.50
-    grid_nx: 3
-    grid_ny: 3
+    grid_nx: 4
+    grid_ny: 4
     grid_row_major: false
     grid_use_tf_orientation: true
     # Preserve the original field-to-execution frame convention.

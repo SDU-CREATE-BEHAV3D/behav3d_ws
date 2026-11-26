@@ -8,11 +8,13 @@ from .src.fault_session import FaultSession
 class PrintYamlFaultAndScanSequenceNode(PrintYamlAndScanSequenceNode):
     config_filename = "print_yaml_fault_and_scan_sequence_config.yaml"
     default_print_mode = "auto"
+    fault_session_class = FaultSession
+    sequence_name = "print_yaml_fault_and_scan_sequence"
 
     def __init__(self):
-        self.fault_session = FaultSession(self)
+        self.fault_session = self.fault_session_class(self)
         self._loaded_segments = []
-        super().__init__("print_yaml_fault_and_scan_sequence")
+        super().__init__(self.sequence_name)
 
     def _configure_run(self, cfg):
         super()._configure_run(cfg)
@@ -21,7 +23,7 @@ class PrintYamlFaultAndScanSequenceNode(PrintYamlAndScanSequenceNode):
     def _refresh_execution_config(self, cfg):
         super()._refresh_execution_config(cfg)
         if getattr(self, "fault_session", None) is None:
-            self.fault_session = FaultSession(self)
+            self.fault_session = self.fault_session_class(self)
         self.fault_session.configure(
             cfg, config_path=self._default_config_path(), frame_id=self._execution_frame)
         self.print_session.fault_session = self.fault_session

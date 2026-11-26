@@ -11,6 +11,7 @@ import yaml
 
 from behav3d_orchestrator.geometry_representation_scan_print_loop import GeometryRepresentationScanPrintLoopNode
 from behav3d_orchestrator.geometry_representation_fault_scan_print_loop import GeometryRepresentationFaultScanPrintLoopNode
+from behav3d_orchestrator.geometry_representation_periodic_fault_scan_print_loop import GeometryRepresentationPeriodicFaultScanPrintLoopNode
 from behav3d_orchestrator.src.control_session import ControlAwareSession
 from test_bead_execution import FakePrintSession, Commands, pose
 from behav3d_orchestrator.src.print_session import PrintSession
@@ -28,9 +29,14 @@ class GeometryFaultLoopTests(unittest.TestCase):
         backend.start()
         self.addCleanup(backend.stop)
 
-    def run_loop(self, *, fault=True, segments=True, update_pct=None, invalid_mesh=False, request_rescan=False):
+    def run_loop(self, *, fault=True, segments=True, update_pct=None, invalid_mesh=False, request_rescan=False,
+                 periodic=False):
         name = "geometry_representation_fault_scan_print_loop" if fault else "geometry_representation_scan_print_loop"
+        if periodic:
+            name = "geometry_representation_periodic_fault_scan_print_loop"
         output = self.root / name
+        if periodic:
+            output = output.with_name(f"{name}_{'segments' if segments else 'dots'}")
         output.mkdir()
         package = Path(__file__).resolve().parents[1]
         cfg = yaml.safe_load((package / "config" / f"{name}_config.yaml").read_text())[name]["ros__parameters"]
@@ -46,7 +52,9 @@ class GeometryFaultLoopTests(unittest.TestCase):
                    candidate_bead_height_mm=20, oriented_base_to_world_yaw_deg=0,
                    segment_steps_per_second=60, post_segment_retract_steps=20,
                    post_dot_retract_steps=20, dot_dwell_s=0)
-        if fault:
+        if periodic:
+            cfg.update(fault_every_n_beads=-1 if invalid_mesh else 3, extrusion_reduction_pct=25)
+        elif fault:
             cfg.update(fault_region_mesh_path="absent.stl" if invalid_mesh else "region.stl",
                        fault_region_mesh_scale=0.001, extrusion_reduction_pct=40)
         config_path = self.root / f"{name}_config.yaml"
@@ -55,6 +63,8 @@ class GeometryFaultLoopTests(unittest.TestCase):
             config_path.write_text(yaml.safe_dump({name: {"ros__parameters": cfg}}), encoding="utf-8")
         write_config()
         cls = GeometryRepresentationFaultScanPrintLoopNode if fault else GeometryRepresentationScanPrintLoopNode
+        if periodic:
+            cls = GeometryRepresentationPeriodicFaultScanPrintLoopNode
         node = object.__new__(cls)
         node.fault_session = None
         node.print_session = FakePrintSession(output)
@@ -191,3 +201,28 @@ class GeometryFaultLoopTests(unittest.TestCase):
         self.assertEqual(len(result.rescans), 1)
         self.assertEqual(len(result.generations), 3)
         self.assertEqual(sum(len(c["attempted_beads"]) for c in self.manifest(result).values()), 4)
+
+    def test_periodic_loop_counts_across_cycles_and_rescans_for_dots_and_segments(self):
+        for segments in [False, True]:
+            with self.subTest(segments=segments):
+                result = self.run_loop(periodic=True, segments=segments, request_rescan=True)
+                rows = [row for cycle in self.manifest(result).values() for row in cycle['attempted_beads']]
+                self.assertEqual([r['fault_bead_number'] for r in rows], [1, 2, 3, 4])
+                self.assertEqual([r['index'] for r in rows], [12, 29, 12, 29])
+                self.assertEqual([r['requested_net_steps'] for r in rows], [100, 100, 75, 100])
+                self.assertEqual([r['accepted_net_steps'] for r in rows], [100, 100, 75, 100])
+                self.assertEqual(len(result.generations), 3)
+                self.assertEqual(len(result.scans), 2)
+                self.assertEqual(result.markers, [])
+
+    def test_periodic_loop_reloads_percentage_without_resetting_count(self):
+        result = self.run_loop(periodic=True, segments=False, update_pct=50)
+        rows = [r for c in self.manifest(result).values() for r in c['attempted_beads']]
+        self.assertEqual([r['requested_net_steps'] for r in rows], [100, 100, 50, 100])
+        self.assertEqual([r['fault_bead_number'] for r in rows], [1, 2, 3, 4])
+
+    def test_invalid_periodic_interval_is_rejected_before_motion(self):
+        result = self.run_loop(periodic=True, invalid_mesh=True)
+        self.assertTrue(result.errors)
+        self.assertFalse(result.scans)
+        self.assertFalse(result.node.print_session.commands)

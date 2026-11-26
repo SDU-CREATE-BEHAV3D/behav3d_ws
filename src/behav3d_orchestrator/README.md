@@ -359,6 +359,37 @@ command-confirmed volume estimates remain in each cycle's `print_manifest.yaml` 
 capture-session root. The existing loop's original config and default print
 behavior are retained.
 
+## Periodic Fault Workflows (E02 B)
+
+`print_yaml_periodic_fault_and_scan_sequence` runs offline targets;
+`geometry_representation_periodic_fault_scan_print_loop` runs the iterative
+field loop. Each reads its matching `config/<sequence>_config.yaml`, retaining
+the respective region workflow's scan, print, reload and operator controls.
+No fault-region mesh is used.
+
+- `fault_every_n_beads: 5`: reduce beads 5, 10, 15, etc. Set 0 to disable
+  faults or 1 to select every bead.
+- `extrusion_reduction_pct: 25.0`: remove 25% of the selected bead's nominal
+  net steps. At 100%, neither forward extrusion nor retract reaches hardware;
+  the target motion remains.
+
+The counter advances when a bead attempt is recorded, including failed motion
+and fully suppressed extrusion. Scans, previews, rescans and canceled prompts
+do not advance it. It continues across cycles and config reloads and starts at
+1 when a new sequence process starts; it does not resume a previous run's count.
+Changing N keeps the current ordinal and selects future multiples of the new N.
+Runtime edits apply before each offline bead or before the next iterative batch.
+
+Manifests add `fault_bead_number`, `fault_every_n_beads`, `fault_selected` and
+`fault_reduction_pct`. Existing nominal/requested/accepted net-step and volume
+fields retain their meanings, including retract compensation and unknown replies.
+Dots and segments use the same schedule without rewriting source target YAML.
+
+```bash
+ros2 run behav3d_orchestrator print_yaml_periodic_fault_and_scan_sequence
+ros2 run behav3d_orchestrator geometry_representation_periodic_fault_scan_print_loop
+```
+
 ## Candidate Width Modes
 
 `candidate_width_mode: fixed` uses:

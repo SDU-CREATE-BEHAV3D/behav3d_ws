@@ -35,6 +35,8 @@
 ## E02
 -  Extrusion_reduction_pct: 25.0%
 
+### A: Fault Region
+
 - [x] **Offline Rule-Based (Fault Region)**
 
 - **Targets:** `/home/lab/behav3d_ws/yaml/E01/targets_rule_based.yaml`
@@ -42,7 +44,7 @@
 - **Config:** `/home/lab/behav3d_ws/src/behav3d_orchestrator/config/print_yaml_fault_and_scan_sequence_config.yaml`
 - **Sequence:** `/home/lab/behav3d_ws/src/behav3d_orchestrator/behav3d_orchestrator/print_yaml_fault_and_scan_sequence.py`
 
-- [ ] **Iterative (Fault Region)**
+- [x] **Iterative (Fault Region)**
 
 - **Field:** `/home/lab/behav3d_ws/mesh/fields/field_state_centered_30.npz`
 - **Config:** `/home/lab/behav3d_ws/src/behav3d_orchestrator/config/geometry_representation_fault_scan_print_loop_config.yaml`
@@ -50,6 +52,23 @@
 - **Sequence:** `/home/lab/behav3d_ws/src/behav3d_orchestrator/behav3d_orchestrator/geometry_representation_fault_scan_print_loop.py`
 
 - **Pilot run:** `/home/lab/behav3d_ws/captures/261123_141938`
+
+### B: Every N Beads
+
+- Fault_every_n_beads: 5
+- Bead count: attempted targets across cycles; starts at 1 for each run
+
+- [ ] **Offline Rule-Based (Periodic Fault)**
+
+- **Targets:** `/home/lab/behav3d_ws/yaml/E01/targets_rule_based.yaml`
+- **Config:** `/home/lab/behav3d_ws/src/behav3d_orchestrator/config/print_yaml_periodic_fault_and_scan_sequence_config.yaml`
+- **Sequence:** `/home/lab/behav3d_ws/src/behav3d_orchestrator/behav3d_orchestrator/print_yaml_periodic_fault_and_scan_sequence.py`
+
+- [ ] **Iterative (Periodic Fault)**
+
+- **Field:** `/home/lab/behav3d_ws/mesh/fields/field_state_centered_30_base.npz`
+- **Config:** `/home/lab/behav3d_ws/src/behav3d_orchestrator/config/geometry_representation_periodic_fault_scan_print_loop_config.yaml`
+- **Sequence:** `/home/lab/behav3d_ws/src/behav3d_orchestrator/behav3d_orchestrator/geometry_representation_periodic_fault_scan_print_loop.py`
 
 ## E03
 

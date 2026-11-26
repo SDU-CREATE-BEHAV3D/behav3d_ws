@@ -83,7 +83,7 @@ class FaultSession:
         return bool(self.scene.compute_occupancy(query, nsamples=3).numpy()[0] > 0.5
                     or self.scene.compute_distance(query).numpy()[0] <= tolerance)
 
-    def material_steps(self, nominal_steps, pose):
+    def material_steps(self, nominal_steps, pose, *, bead_offset=0):
         p = pose.pose.position
         factor = 1.0 - self.reduction_pct / 100.0 if self.contains((p.x, p.y, p.z)) else 1.0
         return max(0, int(math.floor(int(nominal_steps) * factor + 0.5)))
