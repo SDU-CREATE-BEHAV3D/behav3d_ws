@@ -19,8 +19,8 @@ scan_yaml_targets_sequence:
     # so these values may be tuned while the sequence is running.
     home_before: true
     home_after: true
-    vel_scale: 0.02
-    accel_scale: 0.02
+    vel_scale: 0.04
+    accel_scale: 0.04
     timeout_s: 0.0
     dwell_s: 1.0
     prompt_before_next_plane: true

@@ -165,4 +165,4 @@ print_yaml_fault_and_scan_sequence:
     # Coordinates in mm by default; use scale 1.0 for meter-authored meshes.
     fault_region_mesh_path: /home/lab/behav3d_ws/mesh/fault_region.stl
     fault_region_mesh_scale: 0.001
-    extrusion_reduction_pct: 25.0
+    extrusion_reduction_pct: 50.0
