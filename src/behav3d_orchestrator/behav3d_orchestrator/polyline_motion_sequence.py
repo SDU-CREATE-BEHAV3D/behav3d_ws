@@ -1,68 +1,131 @@
 #!/usr/bin/env python3
 """
 Run with:
-ros2 run behav3d_orchestrator polyline_motion_sequence --ros-args \
-  -p yaml_path:=/home/lab/behav3d_ws/yaml/pilz_polyline_dummy.yaml
+ros2 run behav3d_orchestrator polyline_motion_sequence
+Reads config/polyline_motion_sequence_config.yaml from the source workspace.
+Use --ros-args -p config_path:=/path/to/config.yaml or individual -p overrides.
 """
 
 from __future__ import annotations
 
 import math
+import signal
 import threading
+import time
+from copy import deepcopy
+from pathlib import Path
+
+import yaml
 
 import rclpy
 from rclpy.node import Node
+from rclpy.executors import SingleThreadedExecutor
+from rclpy.signals import SignalHandlerOptions
 from sensor_msgs.msg import JointState
-from behav3d_interfaces.srv import PlanPilzSequenceVirtual
+from behav3d_interfaces.srv import PlanPilzSequenceVirtual, UpdatePrintConfig
 
-from .src.yaml_session import YamlSession
+from .src.polyline_session import PolylineSession
 from .src.free_z_yaw import transport_free_z_yaw
+
+
+CONFIG_FILENAME = "polyline_motion_sequence_config.yaml"
+SRC_CONFIG_PATH = f"/home/lab/behav3d_ws/src/behav3d_orchestrator/config/{CONFIG_FILENAME}"
 
 
 class PolylineMotionSequenceNode(Node):
     def __init__(self):
         super().__init__("polyline_motion_sequence")
 
-        self.declare_parameter("yaml_path", "yaml/pilz_polyline_dummy.yaml")
-        self.declare_parameter("frame_id", "world")
-        self.declare_parameter("eef_link", "extruder_tcp")
-        self.declare_parameter("vel_scale", 0.05)
-        self.declare_parameter("accel_scale", 0.05)
-        self.declare_parameter("blend_radius", 0.005)
-        self.declare_parameter("target_speed_mm_s", 0.0)
-        self.declare_parameter("speed_control_mode", "legacy")
-        self.declare_parameter("pilz_max_trans_vel_m_s", 1.0)
-        self.declare_parameter("orientation_mode", "fixed")
-        self.declare_parameter("execute_motion", True)
-        self.declare_parameter("preview_start_mode", "current")
-        self.declare_parameter("retime_constant_tcp_speed", False)
-        self.declare_parameter("retime_min_dt_s", 0.001)
-        self.declare_parameter("tcp_sample_spacing_mm", 2.0)
-        self.declare_parameter("speed_tolerance", 0.05)
-        self.declare_parameter("speed_max_iterations", 5)
-        self.declare_parameter("speed_require_convergence", False)
-        self.declare_parameter("tcp_speed_warn_fraction", 0.8)
-        self.declare_parameter("move_to_polyline_start", True)
-        self.declare_parameter("start_motion", "LIN")
-        self.declare_parameter("start_vel_scale", -1.0)
-        self.declare_parameter("start_accel_scale", -1.0)
-        self.declare_parameter("home_before", True)
-        self.declare_parameter("home_after", False)
-        self.declare_parameter("timeout_s", 0.0)
-        self.declare_parameter("publish_markers", True)
-        self.declare_parameter("axis_length", 0.05)
-        self.declare_parameter("axis_radius", 0.003)
-        self.declare_parameter("clear_markers_before", True)
+        self.declare_parameter("config_path", SRC_CONFIG_PATH)
+        config_path = str(self.get_parameter("config_path").value)
+        config = self._load_source_config(config_path)
 
-        self.session = YamlSession(self)
+        def declare(name, default):
+            value = config.get(name, default)
+            if type(default) is float and type(value) in (int, float):
+                value = float(value)
+                valid = math.isfinite(value)
+            else:
+                valid = type(value) is type(default)
+            if not valid:
+                raise ValueError(f"Config parameter '{name}' must be {type(default).__name__}")
+            # rclpy applies explicit ROS parameter overrides over these defaults.
+            return self.declare_parameter(name, value)
+
+        declare("yaml_path", "yaml/pilz_polyline_dummy.yaml")
+        declare("frame_id", "world")
+        declare("eef_link", "extruder_tcp")
+        declare("vel_scale", 0.05)
+        declare("accel_scale", 0.05)
+        declare("blend_radius", 0.005)
+        declare("target_speed_mm_s", 0.0)
+        declare("speed_control_mode", "legacy")
+        declare("pilz_max_trans_vel_m_s", 1.0)
+        declare("orientation_mode", "fixed")
+        declare("execute_motion", True)
+        declare("print_polyline", False)
+        declare("extruder_speed", 1600)
+        declare("retract_steps", 4000)
+        declare("retract_speed", 7000)
+        declare("wait_before_print", 0.3)
+        declare("preview_start_mode", "current")
+        declare("retime_constant_tcp_speed", False)
+        declare("retime_min_dt_s", 0.001)
+        declare("tcp_sample_spacing_mm", 2.0)
+        declare("speed_tolerance", 0.05)
+        declare("speed_max_iterations", 5)
+        declare("speed_require_convergence", False)
+        declare("tcp_speed_warn_fraction", 0.8)
+        declare("move_to_polyline_start", True)
+        declare("z_hop_mm", 20.0)
+        declare("start_motion", "LIN")
+        declare("start_vel_scale", -1.0)
+        declare("start_accel_scale", -1.0)
+        declare("home_before", True)
+        declare("home_after", False)
+        declare("timeout_s", 0.0)
+        declare("publish_markers", True)
+        declare("axis_length", 0.05)
+        declare("axis_radius", 0.003)
+        declare("clear_markers_before", True)
+
+        self.get_logger().info(f"[polyline_motion] Config loaded from: {Path(config_path).expanduser()}")
+
+        self.session = PolylineSession(self)
         self._virtual_seq_client = self.create_client(
             PlanPilzSequenceVirtual, "/behav3d/plan_pilz_sequence_virtual"
         )
+        # OFF bypasses the command queue, sharing the ON client for request ordering.
+        self._extruder_stop_client = self.session.extruder._update_cfg_cli
+        self._extrusion_requested = False
+        self._finished = threading.Event()
         self._worker = threading.Thread(target=self._run, daemon=True)
         self._worker.start()
 
+    @staticmethod
+    def _load_source_config(config_path):
+        path = Path(config_path).expanduser()
+        raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            for key in ("polyline_motion_sequence", "/polyline_motion_sequence", "/**"):
+                if key in raw:
+                    raw = raw[key]
+                    break
+            if isinstance(raw, dict):
+                params = raw.get("ros__parameters")
+                if isinstance(params, dict) and params:
+                    return params
+        raise ValueError(f"Config '{path}' must contain a nonempty ros__parameters mapping")
+
     def _run(self):
         log = self.get_logger()
+        self._extrusion_requested = False
+        def finished():
+            event = getattr(self, '_finished', None)
+            if event is not None:
+                event.set()
+            else:
+                rclpy.shutdown()
 
         yaml_path = str(self.get_parameter("yaml_path").value).strip()
         frame_id = str(self.get_parameter("frame_id").value).strip() or "world"
@@ -76,6 +139,11 @@ class PolylineMotionSequenceNode(Node):
         pilz_max_trans_vel_m_s = float(self.get_parameter("pilz_max_trans_vel_m_s").value)
         orientation_mode = str(self.get_parameter("orientation_mode").value).strip().lower()
         execute_motion = bool(self.get_parameter("execute_motion").value)
+        print_polyline = bool(self.get_parameter("print_polyline").value)
+        extruder_speed = int(self.get_parameter("extruder_speed").value)
+        retract_steps = int(self.get_parameter("retract_steps").value)
+        retract_speed = int(self.get_parameter("retract_speed").value)
+        wait_before_print = float(self.get_parameter("wait_before_print").value)
         preview_start_mode = str(self.get_parameter("preview_start_mode").value).strip().lower()
         retime_min_dt_s = float(self.get_parameter("retime_min_dt_s").value)
         tcp_sample_spacing_mm = float(self.get_parameter("tcp_sample_spacing_mm").value)
@@ -84,6 +152,7 @@ class PolylineMotionSequenceNode(Node):
         speed_require_convergence = bool(self.get_parameter("speed_require_convergence").value)
         tcp_speed_warn_fraction = float(self.get_parameter("tcp_speed_warn_fraction").value)
         move_to_polyline_start = bool(self.get_parameter("move_to_polyline_start").value)
+        z_hop_mm = float(self.get_parameter("z_hop_mm").value)
         start_motion = str(self.get_parameter("start_motion").value).strip().upper() or "LIN"
         start_vel_scale_param = float(self.get_parameter("start_vel_scale").value)
         start_accel_scale_param = float(self.get_parameter("start_accel_scale").value)
@@ -100,10 +169,24 @@ class PolylineMotionSequenceNode(Node):
 
         if not yaml_path:
             log.error("Parameter 'yaml_path' is empty. Set it with --ros-args -p yaml_path:=<path>.")
-            rclpy.shutdown()
+            finished()
             return
 
         try:
+            if not math.isfinite(z_hop_mm) or z_hop_mm < 0:
+                raise ValueError("z_hop_mm must be finite and >= 0")
+            if z_hop_mm > 0 and not move_to_polyline_start:
+                raise ValueError("z_hop_mm requires move_to_polyline_start=true")
+            if print_polyline and not 1 <= extruder_speed <= 65535:
+                raise ValueError("extruder_speed must be between 1 and 65535")
+            if not 0 <= retract_steps <= 4294967295:
+                raise ValueError("retract_steps must be between 0 and 4294967295")
+            if print_polyline and retract_steps and not 1 <= retract_speed <= 65535:
+                raise ValueError("retract_speed must be between 1 and 65535")
+            if not math.isfinite(wait_before_print) or wait_before_print < 0:
+                raise ValueError("wait_before_print must be finite and >= 0 seconds")
+            if print_polyline and execute_motion and not move_to_polyline_start:
+                raise ValueError("print_polyline requires move_to_polyline_start=true to keep travel extrusion OFF")
             if speed_control_mode not in ("legacy", "pilz_native", "retime"):
                 raise ValueError("speed_control_mode must be one of: legacy, pilz_native, retime")
             if orientation_mode not in ("fixed", "free_z_yaw"):
@@ -133,12 +216,18 @@ class PolylineMotionSequenceNode(Node):
                 f"eef='{eef_link}', v={vel_scale:.3f}, a={accel_scale:.3f}, blend={blend_radius:.4f}, "
                 f"target_speed_mm_s={target_speed_mm_s:.3f}, speed_mode={speed_control_mode}, "
                 f"orientation_mode={orientation_mode}, execute_motion={execute_motion}, "
+                f"print_polyline={print_polyline}, extruder_speed={extruder_speed}, "
+                f"retract_steps={retract_steps}, retract_speed={retract_speed}, "
+                f"wait_before_print={wait_before_print:.3f}s, "
                 f"preview_start_mode={preview_start_mode}, "
                 f"retime_constant_tcp_speed={retime_constant_tcp_speed}, "
                 f"tcp_sample_spacing_mm={tcp_sample_spacing_mm:.3f}, retime_min_dt_s={retime_min_dt_s:.4f}, "
                 f"move_to_polyline_start={move_to_polyline_start}, start_motion={start_motion}, "
                 f"start_v={start_vel_scale:.3f}, start_a={start_accel_scale:.3f}"
             )
+
+            if print_polyline and execute_motion:
+                self._stop_extruder()
 
             if publish_markers and clear_markers_before:
                 clear_res = self.session.run_sync(
@@ -165,7 +254,7 @@ class PolylineMotionSequenceNode(Node):
             executed = 0
             executed_polylines = 0
             skipped_polylines: list[int] = []
-            for polyline in polylines:
+            for polyline_number, polyline in enumerate(polylines):
                 sequence_poses = list(polyline.poses)
                 if orientation_mode == "free_z_yaw":
                     pose_result = self.session.run_sync(
@@ -219,13 +308,20 @@ class PolylineMotionSequenceNode(Node):
                         continue
 
                     start_pose = sequence_poses[0]
+                    hopped = execute_motion and polyline_number > 0 and z_hop_mm > 0
+                    if hopped:
+                        self._z_hop(
+                            start_pose, eef_link=eef_link, frame_id=frame_id,
+                            z_hop_mm=z_hop_mm, vel_scale=start_vel_scale,
+                            accel_scale=start_accel_scale, timeout_s=timeout_s)
+                    approach_motion = "LIN" if hopped else start_motion
                     start_command = (
                         self.session.motion.goto(
                             pose=start_pose,
                             eef=eef_link,
                             vel_scale=start_vel_scale,
                             accel_scale=start_accel_scale,
-                            motion=start_motion,
+                            motion=approach_motion,
                             exec=True,
                             enqueue=False,
                         )
@@ -235,13 +331,13 @@ class PolylineMotionSequenceNode(Node):
                             eef=eef_link,
                             vel_scale=start_vel_scale,
                             accel_scale=start_accel_scale,
-                            motion=start_motion,
+                            motion=approach_motion,
                             enqueue=False,
                         )
                     )
                     log.info(
                         f"[polyline_motion] {'Moving' if execute_motion else 'Preview-planning'} "
-                        f"to polyline index={polyline.index} start with {start_motion}: "
+                        f"to polyline index={polyline.index} start with {approach_motion}: "
                         f"({start_pose.pose.position.x:.3f}, "
                         f"{start_pose.pose.position.y:.3f}, "
                         f"{start_pose.pose.position.z:.3f})"
@@ -392,14 +488,17 @@ class PolylineMotionSequenceNode(Node):
                     log.info(f"[polyline_motion] Preview only; polyline index={polyline.index} not executed")
                     continue
 
-                exec_res = self.session.run_sync(self.session.motion.exec(enqueue=False), timeout_s=timeout_s)
+                if print_polyline:
+                    exec_res = self._execute_printed_polyline(
+                        extruder_speed=extruder_speed, retract_steps=retract_steps,
+                        retract_speed=retract_speed, wait_before_print=wait_before_print,
+                        timeout_s=timeout_s)
+                else:
+                    exec_res = self.session.run_sync(self.session.motion.exec(enqueue=False), timeout_s=timeout_s)
                 if not exec_res.get("ok", False):
-                    skipped_polylines.append(int(polyline.index))
-                    log.error(
-                        f"[polyline_motion] Skipping polyline index={polyline.index}: "
-                        f"sequence exec failed: {exec_res.get('error', 'unknown')}"
-                    )
-                    continue
+                    raise RuntimeError(
+                        f"Polyline index={polyline.index} execution failed: "
+                        f"{exec_res.get('error', 'unknown')}; aborting before further travel")
                 executed += len(polyline.poses)
                 executed_polylines += 1
 
@@ -412,10 +511,100 @@ class PolylineMotionSequenceNode(Node):
                 f"Polyline motion sequence complete. Executed polylines={executed_polylines}, "
                 f"skipped={len(skipped_polylines)} indexes={skipped_polylines}, poses={executed}"
             )
+        except InterruptedError:
+            log.warn("[polyline_motion] Stop requested; no further motion or extrusion will start")
         except Exception as exc:
             log.error(f"[polyline_motion_sequence] Sequence failed: {exc}")
         finally:
-            rclpy.shutdown()
+            if self._extrusion_requested:
+                try:
+                    self._stop_extruder()
+                except Exception as exc:
+                    log.error(f"[polyline_motion] Extruder OFF could not be confirmed: {exc}")
+            finished()
+
+    def _execute_printed_polyline(self, *, extruder_speed, retract_steps, retract_speed,
+                                  wait_before_print, timeout_s):
+        if getattr(self.session, 'stop_requested', False):
+            raise InterruptedError('Polyline stop requested')
+        if not self.session.wait_if_paused("before polyline extrusion"):
+            raise RuntimeError("ROS shutdown before polyline extrusion")
+        # Keep compensation, print and retract together across cooperative pauses.
+        with self.session.defer_pause():
+            try:
+                if retract_steps:
+                    self._polyline_extruder_steps(
+                        retract_steps, retract_speed, reverse=False, timeout_s=timeout_s)
+                if wait_before_print:
+                    self.get_logger().info(
+                        f"[polyline_motion] Waiting {wait_before_print:.3f}s before printing")
+                    if self.session.wait_for_stop(wait_before_print):
+                        raise InterruptedError('Polyline stop requested')
+                self._extrusion_requested = True
+                on = self.session.run_sync(
+                    self.session.extruder.setExtruder(
+                        True, speed=extruder_speed, reverse=False, enqueue=False),
+                    timeout_s=timeout_s,
+                )
+                if not on.get("ok", False):
+                    raise RuntimeError(f"Extruder ON failed: {on.get('error', 'unknown')}")
+                result = self.session.run_sync(self.session.motion.exec(enqueue=False), timeout_s=timeout_s)
+                self._stop_extruder()
+                if result.get("ok", False) and retract_steps:
+                    self._polyline_extruder_steps(
+                        retract_steps, retract_speed, reverse=True, timeout_s=timeout_s)
+                return result
+            finally:
+                if self._extrusion_requested:
+                    self._stop_extruder()
+
+    def _polyline_extruder_steps(self, steps, speed, *, reverse, timeout_s):
+        self._extrusion_requested = True
+        result = self.session.run_sync(self.session.extruder.print_steps(
+            steps=steps, speed=speed, reverse=reverse, enqueue=False), timeout_s=timeout_s)
+        if not result.get("ok", False) or result.get("metrics", {}).get("accepted_steps") != steps:
+            operation = "Retract" if reverse else "Compensation"
+            raise RuntimeError(f"{operation} failed: {result.get('error') or 'step count not confirmed'}")
+        self._stop_extruder()
+
+    def _z_hop(self, next_start, *, eef_link, frame_id, z_hop_mm,
+               vel_scale, accel_scale, timeout_s):
+        if self._extrusion_requested:
+            raise RuntimeError('Cannot Z-hop while extruder OFF is unconfirmed')
+        current = self.session.run_sync(self.session.camera.get_pose(
+            eef=eef_link, base_frame=frame_id, use_tf=True, enqueue=False), timeout_s=timeout_s)
+        if not current.get('ok', False) or current.get('pose') is None:
+            raise RuntimeError('Z-hop requires current EEF pose from TF')
+        lift = deepcopy(current['pose'])
+        cross = deepcopy(next_start)
+        height = max(lift.pose.position.z, cross.pose.position.z) + z_hop_mm * 0.001
+        lift.pose.position.z = cross.pose.position.z = height
+        for pose in (lift, cross):
+            result = self.session.run_sync(self.session.motion.goto(
+                pose=pose, eef=eef_link, motion='LIN', vel_scale=vel_scale,
+                accel_scale=accel_scale, exec=True, enqueue=False), timeout_s=timeout_s)
+            if not result.get('ok', False):
+                raise RuntimeError(f"Z-hop travel failed: {result.get('error', 'unknown')}")
+
+    def _request_extruder_off(self):
+        req = UpdatePrintConfig.Request()
+        req.set_extrude = True
+        req.extrude_on = False
+        return self._extruder_stop_client.call_async(req)
+
+    def _stop_extruder(self):
+        """Stop independently of motion queue and cooperative pause state."""
+        if not self._extruder_stop_client.wait_for_service(timeout_sec=2.0):
+            raise RuntimeError("Extruder OFF service unavailable")
+        done = threading.Event()
+        future = self._request_extruder_off()
+        future.add_done_callback(lambda _: done.set())
+        if not done.wait(5.0):
+            raise TimeoutError("Extruder OFF response timed out")
+        response = future.result()
+        if response is None or not response.success:
+            raise RuntimeError(f"Extruder OFF failed: {getattr(response, 'message', 'no response')}")
+        self._extrusion_requested = False
 
     def _plan_virtual_polyline(
         self,
@@ -740,15 +929,72 @@ class PolylineMotionSequenceNode(Node):
         return max(float(lo), min(float(hi), float(value)))
 
 
+def _shutdown_polyline(node, executor, timeout_s=5.0):
+    """Keep the executor alive until OFF and this node's motion stop resolve."""
+    node.session.request_stop()
+    off = None
+    needs_off = (node.get_parameter('execute_motion').value
+                 and node.get_parameter('print_polyline').value)
+    confirmed_off = not needs_off
+    if needs_off:
+        try:
+            if not node._extruder_stop_client.service_is_ready():
+                raise RuntimeError('Extruder OFF service unavailable')
+            off = node._request_extruder_off()
+        except Exception as exc:
+            node.get_logger().error(f'Extruder stop could not be requested: {exc}')
+    deadline = time.monotonic() + timeout_s
+    while rclpy.ok() and time.monotonic() < deadline:
+        if (node.session.motion.motion_stopped and node.session.extruder.steps_stopped
+                and (off is None or off.done()) and node._finished.is_set()):
+            break
+        executor.spin_once(timeout_sec=0.05)
+    if off is not None and off.done():
+        try:
+            response = off.result()
+            if response is None or not response.success:
+                raise RuntimeError(getattr(response, 'message', 'no OFF response'))
+            node._extrusion_requested = False
+            confirmed_off = True
+        except Exception as exc:
+            node.get_logger().error(f'Extruder OFF could not be confirmed: {exc}')
+    elif needs_off and off is not None:
+        node.get_logger().error('Extruder OFF could not be confirmed before shutdown timeout')
+    if not node.session.motion.motion_stopped:
+        node.get_logger().error('Robot motion stop could not be confirmed before shutdown timeout')
+    if not node.session.extruder.steps_stopped:
+        node.get_logger().error('Extruder step-action stop could not be confirmed before shutdown timeout')
+    return confirmed_off and node.session.motion.motion_stopped and node.session.extruder.steps_stopped
+
+
 def main(args=None):
-    rclpy.init(args=args)
-    node = PolylineMotionSequenceNode()
+    # Default rclpy signal handlers close the context before cleanup can reply.
+    rclpy.init(args=args, signal_handler_options=SignalHandlerOptions.NO)
+    interrupted = threading.Event()
+    previous_handlers = {}
+    for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        previous_handlers[signum] = signal.signal(signum, lambda *_: interrupted.set())
+    node = None
+    stop_ok = True
+    executor = SingleThreadedExecutor()
     try:
-        rclpy.spin(node)
+        node = PolylineMotionSequenceNode()
+        executor.add_node(node)
+        while rclpy.ok() and not interrupted.is_set() and not node._finished.is_set():
+            executor.spin_once(timeout_sec=0.05)
     finally:
-        node.destroy_node()
+        if node is not None and rclpy.ok():
+            stop_ok = _shutdown_polyline(node, executor)
         if rclpy.ok():
             rclpy.shutdown()
+        executor.shutdown()
+        if node is not None:
+            node._worker.join(timeout=1.0)
+            node.destroy_node()
+        for signum, previous in previous_handlers.items():
+            signal.signal(signum, previous)
+        if not stop_ok:
+            raise SystemExit(1)
 
 
 if __name__ == "__main__":

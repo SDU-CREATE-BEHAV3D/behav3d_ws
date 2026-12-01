@@ -788,6 +788,7 @@ class BeadExecutionTests(unittest.TestCase):
                 cfg = yaml.safe_load((Path(__file__).resolve().parents[1] / "config/print_yaml_fault_and_scan_sequence_config.yaml").read_text())["print_yaml_fault_and_scan_sequence"]["ros__parameters"]
                 prefix = f"fault_{'segment' if segments else 'dot'}_{mode}"
                 cfg.update(fault_region_mesh_path=str(self.root / "region.stl"), prompt_before_print=False,
+                           extrusion_reduction_pct=40,
                            points_per_cycle=2, extrusion_steps_per_mm3=2, segment_steps_per_second=60,
                            dot_steps_n=100, post_dot_retract_steps=20, post_segment_retract_steps=20,
                            run_reconstruction=False, scan_root_folder=f"@session/{prefix}", print_mode=mode)

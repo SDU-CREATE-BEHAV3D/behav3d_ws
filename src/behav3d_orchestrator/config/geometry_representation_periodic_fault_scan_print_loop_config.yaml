@@ -175,7 +175,7 @@ geometry_representation_periodic_fault_scan_print_loop:
     # Theoretical unit calibration: 64000 steps / (pi * 50^2 mm2 * 10 mm).
     # Do not tune extrusion with this value; use candidate_volume_factor.
     extrusion_steps_per_mm3: 0.8148733086
-    dot_speed: 2800
+    dot_speed: 2000
     dot_approach_z_offset_m: 0.1
     dot_z_offset_m: 0.04
     dot_pre_vel_scale: 0.30

@@ -14,7 +14,10 @@ def run_sequence(*, execute_motion, home_ok=True):
     config = Path(__file__).parents[1] / "config/polyline_motion_sequence_config.yaml"
     parameters = yaml.safe_load(config.read_text())["polyline_motion_sequence"]["ros__parameters"]
     assert parameters["home_before"] is True
-    parameters.update(execute_motion=execute_motion, orientation_mode="fixed", publish_markers=False)
+    parameters.update(execute_motion=execute_motion, orientation_mode="fixed", publish_markers=False,
+                      print_polyline=False, z_hop_mm=0.0,
+                      speed_control_mode="pilz_native", target_speed_mm_s=10.0,
+                      retime_constant_tcp_speed=False, preview_start_mode="planned")
     commands = []
     motion = SimpleNamespace()
     for kind in ("home", "goto", "plan", "exec", "setLIN", "setSpd", "setAcc", "setEef"):

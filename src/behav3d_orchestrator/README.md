@@ -185,6 +185,58 @@ Use 50 to reproduce the earlier cutoff or 0 to retain all disconnected parts.
 Small genuine detached parts below the selected size are also removed, so lower
 the cutoff when those are intentional features of the object being scanned.
 
+## Polyline Motion Config
+
+`ros2 run behav3d_orchestrator polyline_motion_sequence` reads
+`src/behav3d_orchestrator/config/polyline_motion_sequence_config.yaml` directly
+on each launch. YAML edits need no build; relaunch the sequence to apply them.
+Settings remain fixed for that run, including trajectories already planned.
+Use `--ros-args -p config_path:=/absolute/path/config.yaml` for another config.
+Explicit ROS parameters, including `-p execute_motion:=false`, override the
+file. An explicit `--params-file` also overrides those defaults, so omit an
+installed params file when using the source config.
+
+`print_polyline: false` keeps motion-only operation. Set it to `true` to enable
+continuous extrusion at `extruder_speed: 1600` during each executed polyline.
+`execute_motion: false` never operates the extruder. Printing requires
+`move_to_polyline_start: true`: HOME, approaches, planning and inter-polyline
+travel stay outside the extrusion window. Every segment inside one polyline
+is considered print geometry; split paths into separate polylines to represent
+travel. `blend_radius: 0.0` retains the configured absence of corner blending.
+
+The sequence confirms extruder OFF before initial motion. At each start P0,
+after successful planning, it advances `retract_steps: 4000` at
+`retract_speed: 7000`, confirms OFF, then waits `wait_before_print: 0.3`
+seconds before starting continuous extrusion and the planned trajectory.
+After successful execution it stops extrusion and retracts the same 4000 steps
+at 7000 before travel. Compensation also runs on the first polyline. Set
+`retract_steps: 0` to disable compensation and retract; set `wait_before_print: 0.0`
+to disable the wait. `retract_speed` controls both compensation and retract;
+`extruder_speed` controls printing.
+
+Failures or timeouts request OFF in a `finally` block and abort further travel;
+a failed print does not start a retract. OFF uses the shared extrusion service
+client directly so a busy motion queue cannot delay it.
+An unconfirmed OFF aborts the sequence before further travel. Cooperative
+pause takes effect outside the compensation/print/retract group. This
+continuous-speed mode does not measure deposited volume.
+
+`z_hop_mm: 20.0` adds travel between polylines: lift vertically to 20 mm above
+the higher of the current TCP and next start, cross at that height, then descend
+with LIN. Z is measured in `frame_id`; there is no hop before the first polyline
+and no extrusion during hop travel. Set 0 to disable. Preview never executes
+the hop; normal planning still validates each real travel.
+
+Ctrl+C (SIGINT), SIGTERM and terminal closure (SIGHUP) latch a stop before shutting ROS down. New commands
+are rejected, the extruder receives OFF independently of the motion queue, and
+the node cancels its own controller and extrusion-step goals, including delayed goal acceptance.
+The wait before printing is interrupted immediately. The executor remains alive
+for up to 5 seconds to receive OFF, motion and extrusion-step result
+confirmation. Errors explicitly report an unconfirmed stop and exit with failure. This also cleans up
+outstanding movement after an execution timeout. SIGKILL (`kill -9`), power loss
+or a broken network cannot be handled by node cleanup and require external
+watchdog/safety protection.
+
 ## YAML Fault Print and Scan
 
 `print_yaml_fault_and_scan_sequence` reuses the YAML-print sequence, scan and

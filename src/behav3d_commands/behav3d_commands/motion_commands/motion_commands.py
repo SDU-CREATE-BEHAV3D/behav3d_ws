@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import threading
 from typing import Any, Callable, Dict, Optional, Sequence
 
 from rclpy.node import Node
@@ -30,6 +31,11 @@ class MotionCommands:
         self._queue = queue
         self._node = node
         self._ctrl = ActionClient(node, FollowJointTrajectory, controller_action)
+        self._exec_lock = threading.RLock()
+        self._exec_stopping = False
+        self._pending_exec = set()
+        self._active_exec = {}
+        self._exec_state_unknown = False
 
         self._ptp_cli = node.create_client(PlanPilzPtp, "/behav3d/plan_pilz_ptp")
         self._lin_cli = node.create_client(PlanPilzLin, "/behav3d/plan_pilz_lin")
@@ -569,6 +575,9 @@ class MotionCommands:
         fut.add_done_callback(_on_planned)
 
     def exec_follow_traj(self, jt: JointTrajectory, *, cmd: Command) -> None:
+        if self._exec_stopping:
+            cmd.finish_flag(ok=False, phase="exec", error="Motion stop requested")
+            return
         if not self._ctrl.wait_for_server(timeout_sec=2.0):
             cmd.finish_flag(ok=False, phase="exec", error="controller not available")
             return
@@ -581,19 +590,56 @@ class MotionCommands:
             f"({len(jt.points)} pts, duration={self._trajectory_duration_s(jt):.3f}s, "
             f"interior_zero_velocity_points={self._interior_zero_velocity_points(jt)})..."
         )
-        send_fut = self._ctrl.send_goal_async(goal)
+        with self._exec_lock:
+            stopping = self._exec_stopping
+            if not stopping:
+                send_fut = self._ctrl.send_goal_async(goal)
+                self._pending_exec.add(send_fut)
+        if stopping:
+            cmd.finish_flag(ok=False, phase="exec", error="Motion stop requested")
+            return
 
         def _on_goal_sent(f):
-            handle = f.result()
+            error = None
+            with self._exec_lock:
+                self._pending_exec.discard(f)
+                try:
+                    handle = f.result()
+                except Exception as exc:
+                    self._exec_state_unknown = True
+                    error = exc
+                    handle = None
+                if handle and handle.accepted:
+                    self._active_exec[id(handle)] = handle
+                stopping = self._exec_stopping
+            if error is not None:
+                cmd.finish_flag(ok=False, phase="exec", error=f"Goal reply failed: {error}")
+                return
             if not handle or not handle.accepted:
                 cmd.finish_flag(ok=False, phase="exec", error="exec goal rejected")
                 return
 
-            res_fut = handle.get_result_async()
-            res_fut.add_done_callback(_on_result)
+            try:
+                res_fut = handle.get_result_async()
+            except Exception as exc:
+                with self._exec_lock:
+                    self._exec_state_unknown = True
+                cmd.finish_flag(ok=False, phase="exec", error=f"Motion result request failed: {exc}")
+                return
+            res_fut.add_done_callback(lambda result: _on_result(result, handle))
+            if stopping:
+                self._cancel_exec(handle)
 
-        def _on_result(rf):
-            res = rf.result().result
+        def _on_result(rf, handle):
+            try:
+                res = rf.result().result
+            except Exception as exc:
+                with self._exec_lock:
+                    self._exec_state_unknown = True
+                cmd.finish_flag(ok=False, phase="exec", error=f"Motion result failed: {exc}")
+                return
+            with self._exec_lock:
+                self._active_exec.pop(id(handle), None)
             err = int(getattr(res, "error_code", -999))
             is_ok = (err == 0)
 
@@ -605,6 +651,32 @@ class MotionCommands:
             )
 
         send_fut.add_done_callback(_on_goal_sent)
+
+    def request_stop(self):
+        """Latch stop and cancel only goals submitted by this command instance."""
+        with self._exec_lock:
+            self._exec_stopping = True
+            handles = list(self._active_exec.values())
+        for handle in handles:
+            self._cancel_exec(handle)
+
+    def _cancel_exec(self, handle):
+        try:
+            future = handle.cancel_goal_async()
+            def done(result):
+                try:
+                    if not result.result().goals_canceling:
+                        self._node.get_logger().warn("Motion cancellation not accepted; awaiting goal result")
+                except Exception as exc:
+                    self._node.get_logger().error(f"Motion cancellation failed: {exc}")
+            future.add_done_callback(done)
+        except Exception as exc:
+            self._node.get_logger().error(f"Motion cancellation request failed: {exc}")
+
+    @property
+    def motion_stopped(self):
+        with self._exec_lock:
+            return not self._pending_exec and not self._active_exec and not self._exec_state_unknown
 
     def set_motion_mode(self, mode: str, *, cmd: Command) -> None:
         new_mode = self._normalize_motion(mode, cmd)
