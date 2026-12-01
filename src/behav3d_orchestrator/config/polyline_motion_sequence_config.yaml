@@ -36,10 +36,9 @@ polyline_motion_sequence:
     extruder_speed: 1600
     # Forward compensation at every start (including the first), reverse at every end; 0 disables both.
     retract_steps: 4000
-    # Motor speed for retract and forward compensation.
     retract_speed: 7000
     # Seconds after compensation, with the motor OFF, before starting print motion.
-    wait_before_print: 0.3
+    wait_before_print: 2.5
     # Preview start modes. Options: current, planned
     preview_start_mode: current
     # Same motion.home() as print_yaml_and_scan; only runs with execute_motion=true.
