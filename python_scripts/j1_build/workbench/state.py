@@ -11,7 +11,7 @@ import numpy as np
 from dds import Simulator, SimulationResult
 
 from .config import Parameters, SimulationOptions, DisplayOptions
-from .preferences import options_from_dict, validate_camera_settings
+from .preferences import options_from_dict, validate_camera_settings, write_json
 
 
 def file_hash(path):
@@ -34,6 +34,11 @@ def save_state(session, destination, parameters, view):
         return key
     assets = dict(scan=asset(session.scan_path), fixed_goal=asset(session.fixed_field_path),
                   original_goal=asset(session.original_field_path))
+    scene_meshes = []
+    for i, record in enumerate(session.scene_meshes):
+        key = f"scene_mesh_{i:04d}"
+        assets[key] = asset(record["path"])
+        scene_meshes.append({**{k: v for k, v in record.items() if k != "path"}, "asset_key": key})
     width_path = Path(parameters.width_field_path).expanduser()
     if parameters.width_field_path and width_path.is_file():
         assets["current_width"] = asset(width_path)
@@ -44,11 +49,14 @@ def save_state(session, destination, parameters, view):
         relative = record.get("inputs", {}).get("width_snapshot")
         if relative:
             history_inputs[relative] = asset(session.output / relative)
+        for mesh in record.get("inputs", {}).get("scene_meshes", []):
+            relative = mesh["path"]
+            history_inputs[relative] = asset(session.output / relative)
     metadata = dict(version=1, cycle=session.revision, simulation=asdict(session.options),
                     parameters=asdict(parameters), view=view, assets=assets,
                     history_inputs=history_inputs, history=session.history,
                     active_goal="original_goal" if session.field_path == session.original_field_path else "fixed_goal",
-                    scan_scale=session.scan_scale, scan_yaw=session.scan_yaw)
+                    scan_scale=session.scan_scale, scan_yaw=session.scan_yaw, scene_meshes=scene_meshes)
     # A temporary sibling makes the final replacement atomic and leaves any
     # previous save intact if compression or input reading fails.
     with tempfile.TemporaryDirectory(prefix=".state-save-", dir=destination.parent) as directory:
@@ -125,6 +133,19 @@ def load_state(source, paths):
         s.scan_path = s.output / assets["scan"]
         s.field_path = s.output / assets[metadata["active_goal"]]
         s.field = load_field_state_npz(s.field_path)
+        from .scene_inputs import load_scene_mesh
+        for item in metadata.get("scene_meshes", []):
+            record = dict(item)
+            record["path"] = str(s.output / assets[record.pop("asset_key")])
+            if file_hash(record["path"]) != record["sha256"]:
+                raise ValueError("State scene mesh does not match its content hash")
+            if not 0 <= record["added_after_cycle"] <= cycle:
+                raise ValueError("State scene mesh has an invalid insertion cycle")
+            s.base += load_scene_mesh(record["path"], record["scale"], record["yaw"])
+            s.scene_meshes.append(record)
+        s.current_scan = s.base
+        if s.scene_meshes:
+            write_json(s.output / "scene_meshes.json", s.scene_mesh_manifest())
         for relative, stored in metadata.get("history_inputs", {}).items():
             target = (s.output / relative).resolve()
             if not target.is_relative_to(s.output.resolve()):

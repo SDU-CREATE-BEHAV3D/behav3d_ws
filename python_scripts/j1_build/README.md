@@ -40,6 +40,12 @@ On Linux/macOS, run `behav3d/bin/python python_scripts/j1_build/workbench/app.py
 
 ## Controls and defaults
 
+In the desktop workbench, pause between cycles and use **Scene inputs → Add
+scene STL…** to add geometry to the existing environment and raycasting.
+Choose Millimeters or Meters; the STL must already be positioned in world
+coordinates. The next preview uses the new surface while retaining accepted
+beads and the camera. **Save/Open state** includes added mesh assets.
+
 - `N`: accept the current targets and advance; `Q`/`Esc`: finish.
 - Add `--no-vis` for terminal stepping (`n`/`q`, then Enter).
 - Candidate mode: `gradient_lift`; seven candidates per cycle.
@@ -65,20 +71,21 @@ support Windows environments with restricted default cache directories.
 
 Both launchers use `workbench/user_defaults.json` input preferences when present,
 falling back to `InputOptions` in `workbench/config.py`. Built-in defaults load
-the tracked `mesh/ScanMesh_simple_centered.stl` at scale 0.001 and yaw 0 degrees,
-with `mesh/fields/field_state_centered_subdiv1.npz` as the goal.
+`mesh/ScanMesh_simple_centered_30.stl` at scale 0.001 and yaw 0 degrees, with
+`mesh/fields/field_state_centered_30_subdiv1.npz` as the goal.
 
-The centered base field is `mesh/fields/field_state_centered.npz` (2,424 vertices,
-4,590 triangles). The extra Loop-subdivision state has 9,436 vertices and 18,360
-triangles and follows that base file for field-width mode. The original heat
-distribution is preserved under the verified rigid coordinate transform; phi
-has been recalculated against the centered scan. The corresponding inverse
-width map is `mesh/fields/width_field_inverse_heat_centered.npz`.
+The base field is `mesh/fields/field_state_centered_30.npz` (2,252 vertices,
+4,180 triangles). The extra Loop-subdivision state has 8,682 vertices and 16,720
+triangles and follows that base file for field-width mode. Heat was recomputed
+on `mesh/goal_field_original_mm_centered_30.obj` with bottom-1-mm seeds and the
+existing heat solver (`t_coef=2000`); phi was recomputed against the new scan.
+The matching inverse-width map is
+`mesh/fields/width_field_inverse_heat_centered_30.npz`.
 
-`mesh/goal_field_original_mm_centered.obj` and `mesh/fault_region.stl` share the
-same coordinates, in millimeters. Preparation metadata and input hashes are in
-`mesh/fields/centered_field_preparation.json`. Earlier example inputs remain
-available for explicit command-line overrides.
+The goal, scan and updated `mesh/fault_region.stl` share coordinates in mm.
+The fault region does not affect heat. Preparation metadata and input hashes
+are in `mesh/fields/centered_30_field_preparation.json`. Earlier field files
+remain available. Existing saved camera settings are preserved.
 
 Paper, Front and Top frame the active goal. The Paper preset looks from +X/-Y
 and above, with world Z upright. Saved local camera preferences override the

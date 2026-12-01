@@ -15,6 +15,29 @@ The existing `run_simulation.cmd` launcher retains the reference loop.
 
 ## Controls
 
+### Adding an STL between cycles
+
+Pause the run and wait for the current operation to finish. In **Scene inputs**,
+choose **STL units** (Millimeters by default, or Meters) and click
+**Add scene STL…**. The STL must already be positioned in world coordinates;
+no automatic placement or scan yaw is applied. Open surfaces can be used.
+
+The surface is added to the existing scan and accepted DDS surface for
+raycasting. The previous preview is invalidated and recomputed against the
+updated scene. Accepted beads, cycle numbers, goal heat, candidate/rule modules
+and camera settings are retained. The import does not add DDS material or
+expand the voxel domain. The existing DDS domain checks still apply to future
+deposits. Hiding **Environment · scan + added meshes** affects display only.
+
+Multiple STLs can be added. Each input is copied once by content hash into the
+session's `inputs/` folder, and `scene_meshes.json` records its units, source,
+hash and insertion cycle. Accepted-cycle metadata records the active scene
+inputs. **Save state** includes the mesh assets; **Open state** rebuilds the
+same raycasting scene even if the original STL has moved or been deleted.
+**Export** includes the combined scene mesh and the scene manifest. Start a
+new session to reset added meshes. **Save defaults** keeps startup preferences;
+use **Save state** to retain inserted geometry.
+
 ### Editing startup defaults
 
 **Save defaults** stores the current batch parameters, new-session settings,
@@ -25,9 +48,14 @@ return to `config.py`. Explicit launch arguments still override input defaults.
 
 You can also edit `workbench/config.py` and restart the workbench:
 
-The local built-in inputs now select `mesh/ScanMesh_simple_centered.stl` and
-`mesh/fields/field_state_centered_subdiv1.npz`, with scan scale 0.001 and yaw 0.
-The original field is `mesh/fields/field_state_centered.npz`. The reference-loop
+The local built-in inputs now select `mesh/ScanMesh_simple_centered_30.stl` and
+`mesh/fields/field_state_centered_30_subdiv1.npz`, with scan scale 0.001 and yaw 0.
+The original field is `mesh/fields/field_state_centered_30.npz`. Its heat was
+recomputed on `mesh/goal_field_original_mm_centered_30.obj`, using the bottom
+1 mm as seeds and the existing heat solver with `t_coef=2000`. The matching
+inverse-width map is `mesh/fields/width_field_inverse_heat_centered_30.npz`.
+`mesh/fault_region.stl` contains the updated fault region; it does not affect
+the heat field. Earlier field files remain available. The reference-loop
 launcher reads the same saved input preferences. Paper, Front and Top frame
 the active goal; Paper looks from +X/-Y and above, with world Z kept upright.
 

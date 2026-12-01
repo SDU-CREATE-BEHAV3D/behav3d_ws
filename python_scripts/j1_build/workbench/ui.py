@@ -66,6 +66,9 @@ class Worker(QtCore.QObject):
                 points, z_dirs = load_frame_yaml(job["target_yaml_path"])
                 extra = {"path": job["target_yaml_path"], "points": points, "z_dirs": z_dirs}
                 preview = self.session.preview
+            elif action == "add_scene_mesh":
+                extra = self.session.add_scene_mesh(job["mesh_path"], scale=job["mesh_scale"])
+                preview = None
             elif action == "save_state":
                 extra = save_state(self.session, job["state_path"], job["parameters"], job["view"])
                 preview = self.session.preview
@@ -89,6 +92,7 @@ class Worker(QtCore.QObject):
                 "field_path": str(s.field_path),
                 "field_faces": s.field.field_faces, "heat": s.field.heat_norm,
                 "scan_vertices": np.asarray(s.base.vertices), "scan_faces": np.asarray(s.base.triangles),
+                "scene_mesh_count": len(s.scene_meshes),
                 "last_targets": s.last_targets, "history": list(s.history), "output": s.output,
                 "target_history_points": s.target_history.points,
                 "target_history_z_dirs": s.target_history.z_dirs,
@@ -264,6 +268,18 @@ class Workbench(QtWidgets.QMainWindow):
         note = QtWidgets.QLabel("Changes update the preview.\nOnly Accept batch adds material.")
         note.setWordWrap(True)
         column.addWidget(note)
+        form = self._group(column, "Scene inputs")
+        self.scene_mesh_units = QtWidgets.QComboBox()
+        self.scene_mesh_units.addItem("Millimeters", 0.001)
+        self.scene_mesh_units.addItem("Meters", 1.0)
+        self.scene_mesh_units.setToolTip("STL units. The mesh must already be positioned in world coordinates; no automatic yaw or placement.")
+        form.addRow("STL units", self.scene_mesh_units)
+        self.add_scene_mesh_button = QtWidgets.QPushButton("Add scene STL…")
+        self.add_scene_mesh_button.clicked.connect(self.choose_scene_mesh)
+        self.add_scene_mesh_button.setToolTip("Pause between cycles, then add a surface to the environment and raycasting. Existing scan and deposited beads are retained.")
+        form.addRow(self.add_scene_mesh_button)
+        self.scene_mesh_label = QtWidgets.QLabel("0 added scene meshes")
+        form.addRow(self.scene_mesh_label)
         form = self._group(column, "Next batch · mm")
         self._combo(form, "Mode", "mode", ["gradient_lift", "gradient_walk", "z_lift"], "gradient_lift")
         for label, name, val, low, high in [
@@ -316,7 +332,7 @@ class Workbench(QtWidgets.QMainWindow):
         form = self._group(column, "Layers · display only")
         for key, label, visible in [
             ("goal", "Goal and scalar field", True), ("goal_edges", "Goal edges", False),
-            ("environment", "Initial environment", True),
+            ("environment", "Environment · scan + added meshes", True),
             ("deposits", "Bead surface", True), ("bead_edges", "Bead edges", False),
             ("domain", "DDS domain", False), ("contour", "Phi contour", True),
             ("phantom", "DDS phantom", True),
@@ -590,16 +606,25 @@ class Workbench(QtWidgets.QMainWindow):
             self.pause()
             self.submit("load_target_yaml", target_yaml_path=path)
 
+    def choose_scene_mesh(self):
+        if self.busy or not self.initialized:
+            return
+        self.pause()
+        self.timer.stop()
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Add scene STL", "", "STL mesh (*.stl *.STL)")
+        if path:
+            self.submit("add_scene_mesh", mesh_path=path, mesh_scale=self.scene_mesh_units.currentData())
+
     def submit(self, action, **details):
         if self.busy:
             return
-        if action in {"new", "export", "save_state", "open_state"}:
+        if action in {"new", "export", "save_state", "open_state", "add_scene_mesh"}:
             self.pause()
-        if action == "open_state":
+        if action in {"open_state", "add_scene_mesh"}:
             self.timer.stop()
         try:
             parameters = self.parameters()
-            if action not in {"load_target_yaml", "open_state"}:
+            if action not in {"load_target_yaml", "open_state", "add_scene_mesh"}:
                 parameters.validate()
             job = {"action": action, "parameters": parameters, "options": self.options(),
                    "phantom": self.layers["phantom"].isChecked(),
@@ -617,7 +642,8 @@ class Workbench(QtWidgets.QMainWindow):
                 "accept": "Adding batch and updating surface…", "export": "Exporting…",
                 "offset": "Computing diagnostic…", "phantom": "Computing DDS phantom…",
                 "load_target_yaml": "Loading target YAML for display…", "save_state": "Saving compressed simulation state…",
-                "open_state": "Opening simulation state and rebuilding its surface…"}[action])
+                "open_state": "Opening simulation state and rebuilding its surface…",
+                "add_scene_mesh": "Adding scene mesh to the environment and raycasting…"}[action])
             self.requested.emit(job)
         except Exception as exc:
             self.log.appendPlainText(str(exc))
@@ -654,6 +680,8 @@ class Workbench(QtWidgets.QMainWindow):
         self.new_button.setEnabled(not self.busy)
         self.export_button.setEnabled(not self.busy and self.initialized)
         self.load_target_button.setEnabled(not self.busy and self.initialized)
+        self.add_scene_mesh_button.setEnabled(not self.busy and self.initialized)
+        self.scene_mesh_units.setEnabled(not self.busy)
         self.save_defaults_button.setEnabled(not self.busy and self.initialized)
         self.save_state_button.setEnabled(not self.busy and self.initialized)
         self.open_state_button.setEnabled(not self.busy)
@@ -690,6 +718,16 @@ class Workbench(QtWidgets.QMainWindow):
         job = result["job"]
         action = job["action"]
         self.latest = result
+        self.scene_mesh_label.setText(f"{result.get('scene_mesh_count', 0)} added scene meshes")
+        if action == "add_scene_mesh":
+            self.settings_revision += 1
+            self.preview = None
+            self.preview_revision = -1
+            self._clear_preview()
+            self._environment_scene(result)
+            self.log.appendPlainText(f"Scene STL added after cycle {result['cycle']}: "
+                f"{Path(result['extra']['source_path']).name} · {result['extra']['triangles']:,} triangles · "
+                "raycasting updated; accepted beads retained")
         if action == "open_state":
             self.apply_state_controls(result["extra"])
             self.settings_revision += 1
@@ -803,14 +841,18 @@ class Workbench(QtWidgets.QMainWindow):
         self.actors["goal"] = self.plotter.add_mesh(goal, scalars="priority", cmap="autumn",
             opacity=self.goal_opacity.value(), lighting=self.goal_lighting.isChecked(),
             show_scalar_bar=False, name="goal", reset_camera=False)
-        self.actors["environment"] = self.plotter.add_mesh(polydata(result["scan_vertices"], result["scan_faces"]),
-            color="#d6d5d0", smooth_shading=False, name="environment", reset_camera=False)
+        self._environment_scene(result)
         self.plotter.add_axes()
         self.plotter.hide_axes()
         for key in ("goal", "environment"):
             self.layer_changed(key, self.layers[key].isChecked())
         self.layer_changed("goal_edges", self.layers["goal_edges"].isChecked())
         self.layer_changed("axes", self.layers["axes"].isChecked())
+
+    def _environment_scene(self, result):
+        self.actors["environment"] = self.plotter.add_mesh(polydata(result["scan_vertices"], result["scan_faces"]),
+            color="#d6d5d0", smooth_shading=False, name="environment", reset_camera=False)
+        self.layer_changed("environment", self.layers["environment"].isChecked())
 
     def _surface_scene(self, result):
         surface = result["surface"]

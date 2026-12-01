@@ -1,0 +1,52 @@
+{
+  "method": "Recomputed heat on new goal topology, then recomputed phi against the new scan",
+  "source_files": {
+    "goal_field_original_mm_centered_30.obj": "808d295748fd00f59cb23d5093eaff4b83af3d336f352d3f3c5acb35b41b1f3d",
+    "ScanMesh_simple_centered_30.stl": "3ab3fd49a028508688418b2a220489698c61ca18f96e42a6122b88663d25899a",
+    "fault_region.stl": "20df651513c22f410fb03b7a3f3e22460237eaf091c362dafa425b063d5fda02"
+  },
+  "output_files": {
+    "field_state_centered_30.npz": "103426c6abd8e4ec484f81d0d18647b27d21cc4637ae5e76913c8338a5049f9e",
+    "field_state_centered_30_subdiv1.npz": "37faf95efab31ca1772537159bd2b59ffd1218f611926c5168975190e6762daf",
+    "width_field_inverse_heat_centered_30.npz": "495c1d31f58cf383934a220cd79f495a9069993884d84dbc0bef60fba969c96a"
+  },
+  "original_vertices": 2252,
+  "original_faces": 4180,
+  "subdivided_vertices": 8682,
+  "subdivided_faces": 16720,
+  "heat_settings": {
+    "seed_region": "Bottom 1 mm of the new goal",
+    "seed_level_mm": -177.61984681256024,
+    "seed_count": 62,
+    "t_coef": 2000.0,
+    "solver": "Existing lib_scalar.compute_heat_field"
+  },
+  "heat_range": [
+    0.0,
+    1.0
+  ],
+  "heat_height_correlation": 0.9999608603002856,
+  "phi_contour_segments": 246,
+  "fault_region_watertight": true,
+  "fault_region_affects_heat": false,
+  "camera_changed": false,
+  "validation": [
+    {
+      "width_mode": "fixed",
+      "first_batch_targets": 4,
+      "next_batch_targets": 5,
+      "accepted_cycles": 1
+    },
+    {
+      "width_mode": "field",
+      "first_batch_targets": 4,
+      "next_batch_targets": 5,
+      "accepted_cycles": 1
+    }
+  ],
+  "frame_settings": {
+    "scan_scale": 0.001,
+    "scan_yaw_deg": 0.0,
+    "target_output_yaw_deg": 0.0
+  }
+}

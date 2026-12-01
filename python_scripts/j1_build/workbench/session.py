@@ -29,6 +29,8 @@ from .telemetry import event
 from .width_field import WidthField, original_field_path
 from .target_history import TargetHistory
 from .state import file_hash
+from .preferences import write_json
+from .scene_inputs import snapshot_scene_mesh
 
 
 @dataclass(frozen=True)
@@ -65,6 +67,7 @@ class Session:
         self.base.scale(scan_scale, center=(0, 0, 0))
         rotate_mesh_about_z_origin(self.base, scan_yaw)
         self.current_scan = self.base
+        self.scene_meshes = []
         self.surface = TriangleMesh.empty()
         self.simulator = self.result = self.preview = None
         self.revision = 0
@@ -83,12 +86,32 @@ class Session:
             "scan_scale": scan_scale, "scan_yaw": scan_yaw, "simulation": asdict(options),
         }, indent=2), encoding="utf-8")
 
+    def scene_mesh_manifest(self):
+        return [dict(record, path=Path(record["path"]).relative_to(self.output.resolve()).as_posix())
+                for record in self.scene_meshes]
+
+    def add_scene_mesh(self, path, scale=0.001, yaw=0.0):
+        """Add static environment geometry without replaying or modifying DDS."""
+        mesh, record = snapshot_scene_mesh(path, self.output, scale, yaw, self.revision)
+        base = self.base + mesh
+        current_scan = base if self.surface.is_empty else base + dds_surface_to_open3d_mesh(self.surface)
+        records = [*self.scene_meshes, record]
+        manifest = [dict(item, path=Path(item["path"]).relative_to(self.output.resolve()).as_posix())
+                    for item in records]
+        write_json(self.output / "scene_meshes.json", manifest)
+        self.base, self.current_scan, self.scene_meshes = base, current_scan, records
+        self.geometry_cache.clear()
+        self.diagnostic_cache.clear()
+        self.preview = self.phantom_cache = None
+        return dict(record, vertices=len(mesh.vertices), triangles=len(mesh.triangles),
+                    scene_mesh_count=len(records))
+
     def _width_inputs(self, parameters):
         path = self.original_field_path if parameters.width_mode == "field" else self.fixed_field_path
         field = self.field if path == self.field_path else load_field_state_npz(path)
         width = None
         metadata = {"field": str(path), "field_sha256": file_hash(path),
-                    "width_mode": parameters.width_mode}
+                    "width_mode": parameters.width_mode, "scene_meshes": self.scene_mesh_manifest()}
         if parameters.width_mode == "field":
             source = Path(parameters.width_field_path).expanduser().resolve()
             stat = source.stat()
@@ -352,4 +375,5 @@ class Session:
                 write_mesh(directory / "dds_surface.ply", self.surface)
         (directory / "history.json").write_text(json.dumps(self.history, indent=2), encoding="utf-8")
         shutil.copyfile(self.target_history.path, directory / self.target_history.path.name)
+        write_json(directory / "scene_meshes.json", self.scene_mesh_manifest())
         return directory
