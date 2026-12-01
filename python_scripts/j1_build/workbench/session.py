@@ -30,7 +30,7 @@ from .width_field import WidthField, original_field_path
 from .target_history import TargetHistory
 from .state import file_hash
 from .preferences import write_json
-from .scene_inputs import snapshot_scene_mesh
+from .scene_inputs import snapshot_scene_mesh, build_scene_base, rigid_transform
 
 
 @dataclass(frozen=True)
@@ -90,6 +90,37 @@ class Session:
         return [dict(record, path=Path(record["path"]).relative_to(self.output.resolve()).as_posix())
                 for record in self.scene_meshes]
 
+    def use_field(self, source):
+        """Use a saved editor field while retaining accepted DDS and environment."""
+        source = Path(source).expanduser().resolve()
+        with np.load(source, allow_pickle=False) as data:
+            if "editor_version" not in data or int(data["editor_version"].item()) != 1:
+                raise ValueError("Select a field saved by Calculate field")
+        inputs = self.output / "inputs"
+        inputs.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".field-", dir=inputs) as directory:
+            pending = Path(directory) / "goal.npz"
+            shutil.copyfile(source, pending)
+            digest = file_hash(pending)
+            field = load_field_state_npz(pending)
+            if not np.isfinite(field.heat_norm).all():
+                raise ValueError("Field contains non-finite scalar values")
+            destination = inputs / f"goal-{digest}.npz"
+            if not destination.exists():
+                pending.replace(destination)
+        manifest_path = self.output / "field_changes.json"
+        changes = json.loads(manifest_path.read_text()) if manifest_path.exists() else []
+        record = dict(after_cycle=self.revision, source=str(source), sha256=digest,
+                      field=destination.relative_to(self.output).as_posix())
+        write_json(manifest_path, [*changes, record])
+        self.field = field
+        self.field_path = self.fixed_field_path = self.original_field_path = destination
+        self.width_cache.clear()
+        self.geometry_cache.clear()
+        self.diagnostic_cache.clear()
+        self.preview = self.phantom_cache = None
+        return record
+
     def add_scene_mesh(self, path, scale=0.001, yaw=0.0):
         """Add static environment geometry without replaying or modifying DDS."""
         mesh, record = snapshot_scene_mesh(path, self.output, scale, yaw, self.revision)
@@ -106,12 +137,35 @@ class Session:
         return dict(record, vertices=len(mesh.vertices), triangles=len(mesh.triangles),
                     scene_mesh_count=len(records))
 
+    def move_scene_mesh(self, index, transform):
+        """Rebuild static geometry at a new pose, preserving all accepted DDS."""
+        if not isinstance(index, int) or not 0 <= index < len(self.scene_meshes):
+            raise ValueError("Select an added scene mesh")
+        matrix = rigid_transform(transform)
+        records = [dict(record) for record in self.scene_meshes]
+        records[index].update(transform=matrix.tolist(), moved_after_cycle=self.revision)
+        base = build_scene_base(self.scan_path, self.scan_scale, self.scan_yaw, records)
+        scan = base if self.surface.is_empty else base + dds_surface_to_open3d_mesh(self.surface)
+        manifest = [dict(item, path=Path(item["path"]).relative_to(self.output.resolve()).as_posix()) for item in records]
+        write_json(self.output / "scene_meshes.json", manifest)
+        self.base, self.current_scan, self.scene_meshes = base, scan, records
+        self.geometry_cache.clear()
+        self.diagnostic_cache.clear()
+        self.preview = self.phantom_cache = None
+        return dict(index=index, source_path=records[index]["source_path"], transform=matrix.tolist())
+
     def _width_inputs(self, parameters):
         path = self.original_field_path if parameters.width_mode == "field" else self.fixed_field_path
         field = self.field if path == self.field_path else load_field_state_npz(path)
         width = None
         metadata = {"field": str(path), "field_sha256": file_hash(path),
                     "width_mode": parameters.width_mode, "scene_meshes": self.scene_mesh_manifest()}
+        inputs = self.output / "inputs"
+        inputs.mkdir(exist_ok=True)
+        field_snapshot = inputs / f"field-{metadata['field_sha256']}.npz"
+        if not field_snapshot.exists():
+            shutil.copyfile(path, field_snapshot)
+        metadata["field_snapshot"] = field_snapshot.relative_to(self.output).as_posix()
         if parameters.width_mode == "field":
             source = Path(parameters.width_field_path).expanduser().resolve()
             stat = source.stat()

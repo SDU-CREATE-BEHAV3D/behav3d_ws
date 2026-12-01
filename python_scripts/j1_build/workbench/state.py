@@ -46,6 +46,9 @@ def save_state(session, destination, parameters, view):
         raise FileNotFoundError(f"Width field not found: {width_path}")
     history_inputs = {}
     for record in session.history:
+        field_snapshot = record.get("inputs", {}).get("field_snapshot")
+        if field_snapshot:
+            history_inputs[field_snapshot] = asset(session.output / field_snapshot)
         relative = record.get("inputs", {}).get("width_snapshot")
         if relative:
             history_inputs[relative] = asset(session.output / relative)
@@ -141,7 +144,7 @@ def load_state(source, paths):
                 raise ValueError("State scene mesh does not match its content hash")
             if not 0 <= record["added_after_cycle"] <= cycle:
                 raise ValueError("State scene mesh has an invalid insertion cycle")
-            s.base += load_scene_mesh(record["path"], record["scale"], record["yaw"])
+            s.base += load_scene_mesh(record["path"], record["scale"], record["yaw"], record.get("transform"))
             s.scene_meshes.append(record)
         s.current_scan = s.base
         if s.scene_meshes:

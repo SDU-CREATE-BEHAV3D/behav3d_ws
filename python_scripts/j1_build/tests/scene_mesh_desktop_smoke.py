@@ -18,6 +18,7 @@ root, _ = paths()
 from workbench.config import InputOptions, Parameters, SimulationOptions, DisplayOptions
 from workbench.preferences import write_json, camera_settings
 from workbench.ui import Workbench
+from workbench.scene_placement import ScenePlacement
 from PySide6 import QtCore, QtWidgets
 
 output = APP / "workbench/outputs" / ("scene-mesh-ui-" + uuid.uuid4().hex[:8])
@@ -41,6 +42,7 @@ w = Workbench(dict(data_root=root, output_root=output,
     preferences_path=preferences)
 w.show()
 phase = 0
+move_stage = 0
 saved_camera = old_token = None
 
 
@@ -50,6 +52,35 @@ def fail(result):
 
 
 w.worker.failed.connect(fail)
+
+
+def drive_move():
+    global move_stage
+    dialog = next((window for window in app.topLevelWidgets()
+                   if isinstance(window, ScenePlacement) and window.isVisible()), None)
+    if dialog is None:
+        return
+    try:
+        if move_stage == 0:
+            assert dialog.affine is not None
+            dialog.controls[2].setValue(20)
+            dialog.controls[5].setValue(10)
+            matrix = dialog.matrix.copy()
+            matrix[0, 3] += .001
+            dialog.actor.user_matrix = matrix
+            dialog.widget_moved(matrix)
+            assert abs(dialog.controls[0].value() - 1) < 1e-6
+            dialog.plotter.render_window.MakeCurrent()
+            dialog.plotter.screenshot(str(output / "scene_move.png"))
+            move_stage = 1
+            dialog.apply_button.click()
+        elif move_stage == 1:
+            assert abs(dialog.controls[2].value() - 20) < 1e-6
+            dialog.controls[2].setValue(99)
+            move_stage = 2
+            dialog.reject()
+    except Exception:
+        fail(traceback.format_exc())
 
 
 def poll():
@@ -81,16 +112,51 @@ def poll():
             w.layers["environment"].setChecked(True)
             w.plotter.render_window.MakeCurrent()
             w.plotter.screenshot(str(output / "scene_added.png"))
-            w.accept_preview()
             phase = 3
-        elif phase == 3 and w.latest["cycle"] == 2:
+            w.move_scene_mesh_button.click()
+        elif phase == 3:
+            assert w.latest["cycle"] == 1
+            assert abs(w.actors["environment"].GetBounds()[5] + .12) < 1e-6
+            assert camera_settings(w.plotter) == saved_camera
+            phase = 4
+            w.move_scene_mesh_button.click()
+        elif phase == 4:
+            assert move_stage == 2
+            assert abs(w.actors["environment"].GetBounds()[5] + .12) < 1e-6
+            assert camera_settings(w.plotter) == saved_camera
+            w.accept_preview()
+            phase = 5
+        elif phase == 5 and w.latest["cycle"] == 2:
             assert camera_settings(w.plotter) == saved_camera
             assert w.latest["scene_mesh_count"] == 1
             assert w.add_scene_mesh_button.isEnabled()
             assert any("Scene STL added after cycle 1" in line for line in w.log.toPlainText().splitlines())
-            print(json.dumps(dict(passed=True, cycles=2, added_meshes=1, camera_preserved=True,
+            state = w.worker.session.result
+            token = w.preview.token
+            with patch.object(w.worker.session, "prepare", side_effect=AssertionError("Review must not prepare a simulation")):
+                w.timeline_slider.setValue(1)
+                w.timeline_timer.stop()
+                w.show_review()
+                assert w.review_cycle == 1
+                assert not w.accept_button.isEnabled() and not w.parameter_panel.isEnabled()
+                assert w.actors["environment"].GetBounds()[5] < -.15
+                assert "nominal beads" in w.status.text()
+                w.timeline_slider.setValue(2)
+                w.timeline_timer.stop()
+                w.show_review()
+                assert abs(w.actors["environment"].GetBounds()[5] + .12) < 1e-6
+                w.plotter.render_window.MakeCurrent()
+                w.plotter.screenshot(str(output / "timeline_cycle_2.png"))
+                w.live_button.click()
+            assert w.review_cycle is None and w.parameter_panel.isEnabled()
+            assert w.worker.session.result is state and w.preview.token == token
+            assert w.worker.session.revision == 2
+            assert w.meshes["deposits"].n_cells == len(w.latest["surface"].faces)
+            assert camera_settings(w.plotter) == saved_camera
+            print(json.dumps(dict(passed=True, cycles=2, added_meshes=1, move_and_cancel=True, visual_timeline=True, camera_preserved=True,
                                   screenshot=str(output / "scene_added.png"))), flush=True)
             timer.stop()
+            move_timer.stop()
             w.close()
             app.quit()
     except Exception:
@@ -100,5 +166,8 @@ def poll():
 timer = QtCore.QTimer()
 timer.timeout.connect(poll)
 timer.start(100)
+move_timer = QtCore.QTimer()
+move_timer.timeout.connect(drive_move)
+move_timer.start(100)
 QtCore.QTimer.singleShot(180000, lambda: fail("Timed out waiting for scene-mesh UI checks"))
 app.exec()

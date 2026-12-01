@@ -12,7 +12,7 @@ from lib_scalar.geometry import load_triangle_mesh_legacy
 from .state import file_hash
 
 
-def load_scene_mesh(path, scale, yaw=0.0):
+def load_scene_mesh(path, scale, yaw=0.0, transform=None):
     """Load a surface in world coordinates, applying explicit units and Z yaw."""
     if not math.isfinite(scale) or scale <= 0 or not math.isfinite(yaw):
         raise ValueError("Scene mesh scale must be positive and scale/yaw must be finite")
@@ -36,7 +36,29 @@ def load_scene_mesh(path, scale, yaw=0.0):
         raise ValueError("Scene mesh has no usable triangle surface")
     mesh.scale(scale, center=(0, 0, 0))
     rotate_mesh_about_z_origin(mesh, yaw)
+    if transform is not None:
+        matrix = rigid_transform(transform)
+        mesh.transform(matrix)
     return mesh
+
+
+def rigid_transform(values):
+    matrix = np.asarray(values, dtype=float)
+    if matrix.shape != (4, 4) or not np.isfinite(matrix).all():
+        raise ValueError("Placement must be a finite 4x4 matrix")
+    if not np.allclose(matrix[3], [0, 0, 0, 1]) or not np.allclose(
+            matrix[:3, :3].T @ matrix[:3, :3], np.eye(3), atol=1e-6) or not np.isclose(
+                np.linalg.det(matrix[:3, :3]), 1., atol=1e-6):
+        raise ValueError("Placement must contain only rotation and translation")
+    return matrix.copy()
+
+
+def build_scene_base(scan_path, scale, yaw, records, exclude=None):
+    base = load_scene_mesh(scan_path, scale, yaw)
+    for index, record in enumerate(records):
+        if index != exclude:
+            base += load_scene_mesh(record["path"], record["scale"], record["yaw"], record.get("transform"))
+    return base
 
 
 def snapshot_scene_mesh(source, output, scale, yaw, cycle):

@@ -69,6 +69,14 @@ class Worker(QtCore.QObject):
             elif action == "add_scene_mesh":
                 extra = self.session.add_scene_mesh(job["mesh_path"], scale=job["mesh_scale"])
                 preview = None
+            elif action == "move_scene_mesh":
+                extra = self.session.move_scene_mesh(job["mesh_index"], job["mesh_transform"])
+                preview = None
+            elif action == "use_field":
+                extra = self.session.use_field(job["field_path"])
+                self.paths.update(field_path=self.session.fixed_field_path,
+                                  original_path=self.session.original_field_path)
+                preview = None
             elif action == "save_state":
                 extra = save_state(self.session, job["state_path"], job["parameters"], job["view"])
                 preview = self.session.preview
@@ -93,6 +101,7 @@ class Worker(QtCore.QObject):
                 "field_faces": s.field.field_faces, "heat": s.field.heat_norm,
                 "scan_vertices": np.asarray(s.base.vertices), "scan_faces": np.asarray(s.base.triangles),
                 "scene_mesh_count": len(s.scene_meshes),
+                "scene_meshes": [dict(record) for record in s.scene_meshes],
                 "last_targets": s.last_targets, "history": list(s.history), "output": s.output,
                 "target_history_points": s.target_history.points,
                 "target_history_z_dirs": s.target_history.z_dirs,
@@ -135,6 +144,7 @@ class Workbench(QtWidgets.QMainWindow):
         self.loaded_targets = None
         self.initialized = False
         self.scene_field_path = None
+        self.review_cycle = None
         self.controls = {}
         self.layers = {}
         self.preferences_path = Path(preferences_path)
@@ -179,6 +189,7 @@ class Workbench(QtWidgets.QMainWindow):
         self.save_defaults_button = self.button("Save defaults", self.save_current_defaults, storage)
         self.save_state_button = self.button("Save state…", self.choose_save_state, storage)
         self.open_state_button = self.button("Open state…", self.choose_open_state, storage)
+        self.field_editor_button = self.button("Calculate field…", self.choose_field_editor, storage)
         self.captures_button = self.button("Save captures", self.save_captures, storage)
         self.captures_button.setToolTip("Save Paper, Front and Top PNGs in the session captures folder, keeping current layers and appearance.")
         storage.addStretch()
@@ -191,6 +202,23 @@ class Workbench(QtWidgets.QMainWindow):
         configure_studio_lighting(self.plotter)
         self.overlay = attach_viewer(self.plotter)
         layout.addWidget(self.plotter.interactor, stretch=1)
+        timeline = QtWidgets.QHBoxLayout()
+        self.timeline_label = QtWidgets.QLabel("Live")
+        self.timeline_slider = QtWidgets.QSlider(QtCore.Qt.Horizontal)
+        self.timeline_slider.setRange(0, 1)
+        self.timeline_slider.setValue(1)
+        self.timeline_slider.setToolTip("Visual history from saved targets. Historical beads are nominal, unfused geometry.")
+        self.live_button = QtWidgets.QPushButton("Live")
+        self.live_button.clicked.connect(self.return_live)
+        timeline.addWidget(self.timeline_label)
+        timeline.addWidget(self.timeline_slider, stretch=1)
+        timeline.addWidget(self.live_button)
+        layout.addLayout(timeline)
+        self.timeline_timer = QtCore.QTimer(self)
+        self.timeline_timer.setSingleShot(True)
+        self.timeline_timer.setInterval(180)
+        self.timeline_timer.timeout.connect(self.show_review)
+        self.timeline_slider.valueChanged.connect(self.timeline_changed)
         self.setCentralWidget(container)
         self._panels()
         if self.preferences_error:
@@ -264,6 +292,7 @@ class Workbench(QtWidgets.QMainWindow):
         scroll = QtWidgets.QScrollArea()
         scroll.setWidgetResizable(True)
         panel = QtWidgets.QWidget()
+        self.parameter_panel = panel
         column = QtWidgets.QVBoxLayout(panel)
         note = QtWidgets.QLabel("Changes update the preview.\nOnly Accept batch adds material.")
         note.setWordWrap(True)
@@ -278,6 +307,9 @@ class Workbench(QtWidgets.QMainWindow):
         self.add_scene_mesh_button.clicked.connect(self.choose_scene_mesh)
         self.add_scene_mesh_button.setToolTip("Pause between cycles, then add a surface to the environment and raycasting. Existing scan and deposited beads are retained.")
         form.addRow(self.add_scene_mesh_button)
+        self.move_scene_mesh_button = QtWidgets.QPushButton("Move added mesh…")
+        self.move_scene_mesh_button.clicked.connect(self.choose_move_scene_mesh)
+        form.addRow(self.move_scene_mesh_button)
         self.scene_mesh_label = QtWidgets.QLabel("0 added scene meshes")
         form.addRow(self.scene_mesh_label)
         form = self._group(column, "Next batch · mm")
@@ -606,6 +638,42 @@ class Workbench(QtWidgets.QMainWindow):
             self.pause()
             self.submit("load_target_yaml", target_yaml_path=path)
 
+    def choose_field_editor(self):
+        if self.busy or not self.initialized:
+            return
+        self.pause()
+        self.timer.stop()
+        from .field_editor import FieldEditor
+        result = self.latest
+        vertices = np.array(result["scan_vertices"], copy=True)
+        faces = np.array(result["scan_faces"], copy=True)
+        surface = result["surface"]
+        if not surface.is_empty:
+            faces = np.vstack((faces, np.asarray(surface.faces) + len(vertices)))
+            vertices = np.vstack((vertices, np.asarray(surface.vertices)))
+        try:
+            dialog = FieldEditor(result["field_path"], vertices, faces, self.worker.paths["data_root"],
+                                 self.parameters().clearance_mm, parent=self)
+            if dialog.exec() == QtWidgets.QDialog.Accepted and dialog.saved_path:
+                self.submit("use_field", field_path=dialog.saved_path)
+            dialog.deleteLater()
+        except Exception as exc:
+            self.log.appendPlainText("Field editor: " + str(exc))
+
+    def choose_move_scene_mesh(self):
+        if self.busy or not self.initialized or not self.latest.get("scene_mesh_count"):
+            return
+        self.pause()
+        self.timer.stop()
+        from .scene_placement import ScenePlacement
+        try:
+            dialog = ScenePlacement(self.latest, parent=self)
+            if dialog.exec() == QtWidgets.QDialog.Accepted:
+                self.submit("move_scene_mesh", mesh_index=dialog.selected_index, mesh_transform=dialog.matrix.tolist())
+            dialog.deleteLater()
+        except Exception as exc:
+            self.log.appendPlainText("Scene placement: " + str(exc))
+
     def choose_scene_mesh(self):
         if self.busy or not self.initialized:
             return
@@ -616,15 +684,15 @@ class Workbench(QtWidgets.QMainWindow):
             self.submit("add_scene_mesh", mesh_path=path, mesh_scale=self.scene_mesh_units.currentData())
 
     def submit(self, action, **details):
-        if self.busy:
+        if self.busy or self.review_cycle is not None:
             return
-        if action in {"new", "export", "save_state", "open_state", "add_scene_mesh"}:
+        if action in {"new", "export", "save_state", "open_state", "add_scene_mesh", "move_scene_mesh", "use_field"}:
             self.pause()
-        if action in {"open_state", "add_scene_mesh"}:
+        if action in {"open_state", "add_scene_mesh", "move_scene_mesh", "use_field"}:
             self.timer.stop()
         try:
             parameters = self.parameters()
-            if action not in {"load_target_yaml", "open_state", "add_scene_mesh"}:
+            if action not in {"load_target_yaml", "open_state", "add_scene_mesh", "move_scene_mesh", "use_field"}:
                 parameters.validate()
             job = {"action": action, "parameters": parameters, "options": self.options(),
                    "phantom": self.layers["phantom"].isChecked(),
@@ -643,7 +711,9 @@ class Workbench(QtWidgets.QMainWindow):
                 "offset": "Computing diagnostic…", "phantom": "Computing DDS phantom…",
                 "load_target_yaml": "Loading target YAML for display…", "save_state": "Saving compressed simulation state…",
                 "open_state": "Opening simulation state and rebuilding its surface…",
-                "add_scene_mesh": "Adding scene mesh to the environment and raycasting…"}[action])
+                "add_scene_mesh": "Adding scene mesh to the environment and raycasting…",
+                "move_scene_mesh": "Moving scene mesh and updating raycasting…",
+                "use_field": "Loading saved goal field…"}[action])
             self.requested.emit(job)
         except Exception as exc:
             self.log.appendPlainText(str(exc))
@@ -681,11 +751,84 @@ class Workbench(QtWidgets.QMainWindow):
         self.export_button.setEnabled(not self.busy and self.initialized)
         self.load_target_button.setEnabled(not self.busy and self.initialized)
         self.add_scene_mesh_button.setEnabled(not self.busy and self.initialized)
+        self.move_scene_mesh_button.setEnabled(not self.busy and self.initialized and bool(self.latest and self.latest.get("scene_mesh_count")))
         self.scene_mesh_units.setEnabled(not self.busy)
         self.save_defaults_button.setEnabled(not self.busy and self.initialized)
         self.save_state_button.setEnabled(not self.busy and self.initialized)
         self.open_state_button.setEnabled(not self.busy)
+        self.field_editor_button.setEnabled(not self.busy and self.initialized)
         self.captures_button.setEnabled(not self.busy and self.initialized)
+        self.timeline_slider.setEnabled(not self.busy and not self.running and bool(self.latest and self.latest["history"]))
+        self.live_button.setEnabled(not self.busy and self.review_cycle is not None)
+        self.parameter_panel.setEnabled(self.review_cycle is None)
+        if self.review_cycle is not None:
+            for button in (self.preview_button, self.accept_button, self.run_button, self.new_button,
+                           self.export_button, self.load_target_button, self.add_scene_mesh_button,
+                           self.move_scene_mesh_button, self.save_defaults_button, self.save_state_button,
+                           self.open_state_button, self.field_editor_button, self.captures_button):
+                button.setEnabled(False)
+
+    def timeline_changed(self, value):
+        if not self.latest or self.busy:
+            return
+        if value == len(self.latest["history"]) + 1:
+            self.return_live()
+            return
+        self.pause()
+        self.timer.stop()
+        self.review_cycle = value
+        self.timeline_label.setText(f"Cycle {value} · targets")
+        self.set_buttons()
+        self.timeline_timer.start()
+
+    def show_review(self):
+        if self.review_cycle is None or self.busy:
+            return
+        from .target_timeline import historical_scene
+        camera = capture_camera(self.plotter)
+        try:
+            frame, beads, points, directions = historical_scene(self.latest, self.review_cycle)
+            self._static_scene(frame)
+            if beads.n_points:
+                self.meshes["deposits"] = beads
+                self.actors["deposits"] = self.plotter.add_mesh(beads, name="deposits", reset_camera=False,
+                    smooth_shading=True, color=self.material_colors[self.bead_material.currentText()],
+                    **surface_material(self.display_defaults))
+                self.layer_changed("deposits", self.layers["deposits"].isChecked())
+                self.layer_changed("bead_edges", self.layers["bead_edges"].isChecked())
+            self._target_frames("target_history", points, directions)
+            self.status.setText(f"Review cycle {self.review_cycle} · nominal beads reconstructed from targets · Live to continue")
+        except Exception as exc:
+            self.log.appendPlainText("Visual history: " + str(exc))
+            self.return_live()
+        finally:
+            restore_camera(self.plotter, camera)
+            self.plotter.render()
+
+    def return_live(self):
+        self.timeline_timer.stop()
+        was_reviewing = self.review_cycle is not None
+        self.review_cycle = None
+        if not self.latest:
+            return
+        blocked = self.timeline_slider.blockSignals(True)
+        self.timeline_slider.setValue(len(self.latest["history"]) + 1)
+        self.timeline_slider.blockSignals(blocked)
+        self.timeline_label.setText("Live")
+        if was_reviewing:
+            camera = capture_camera(self.plotter)
+            self._static_scene(self.latest)
+            self._surface_scene(self.latest)
+            self._target_frames("target_history", self.latest["target_history_points"], self.latest["target_history_z_dirs"])
+            if self.loaded_targets is not None:
+                self._target_frames("target_imported", self.loaded_targets["points"], self.loaded_targets["z_dirs"])
+            self._domain_scene(self.latest)
+            if self.preview is not None and self.preview_revision == self.settings_revision:
+                self._preview_scene(self.preview)
+            restore_camera(self.plotter, camera)
+            self.plotter.render()
+            self.status.setText(f"Live · cycle {self.latest['cycle']} · ready to continue")
+        self.set_buttons()
 
     @QtCore.Slot(object)
     def completed(self, result):
@@ -718,16 +861,40 @@ class Workbench(QtWidgets.QMainWindow):
         job = result["job"]
         action = job["action"]
         self.latest = result
+        blocked = self.timeline_slider.blockSignals(True)
+        self.timeline_slider.setRange(0, len(result["history"]) + 1)
+        self.timeline_slider.setValue(len(result["history"]) + 1)
+        self.timeline_slider.blockSignals(blocked)
+        if action == "use_field":
+            self.settings_revision += 1
+            self.preview = None
+            self.preview_revision = -1
+            self._clear_preview()
+            reset_width = self.controls["width_mode"].currentText() == "field"
+            for widget in (self.controls["width_mode"], self.width_field_input):
+                widget.blockSignals(True)
+            self.controls["width_mode"].setCurrentText("fixed")
+            self.width_field_input.setText("")
+            for widget in (self.controls["width_mode"], self.width_field_input):
+                widget.blockSignals(False)
+            self.sync_width_controls()
+            self.log.appendPlainText(f"Field saved and loaded: {result['extra']['source']} · accepted beads retained")
+            if reset_width:
+                self.log.appendPlainText("Width mode changed to Fixed; select a matching width field for the new goal before enabling Field mode.")
         self.scene_mesh_label.setText(f"{result.get('scene_mesh_count', 0)} added scene meshes")
-        if action == "add_scene_mesh":
+        if action in {"add_scene_mesh", "move_scene_mesh"}:
             self.settings_revision += 1
             self.preview = None
             self.preview_revision = -1
             self._clear_preview()
             self._environment_scene(result)
-            self.log.appendPlainText(f"Scene STL added after cycle {result['cycle']}: "
-                f"{Path(result['extra']['source_path']).name} · {result['extra']['triangles']:,} triangles · "
-                "raycasting updated; accepted beads retained")
+            if action == "add_scene_mesh":
+                self.log.appendPlainText(f"Scene STL added after cycle {result['cycle']}: "
+                    f"{Path(result['extra']['source_path']).name} · {result['extra']['triangles']:,} triangles · "
+                    "raycasting updated; accepted beads retained")
+            else:
+                self.log.appendPlainText(f"Scene mesh moved after cycle {result['cycle']}: "
+                    f"{Path(result['extra']['source_path']).name} · raycasting updated; accepted beads retained")
         if action == "open_state":
             self.apply_state_controls(result["extra"])
             self.settings_revision += 1

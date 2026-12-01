@@ -15,6 +15,69 @@ The existing `run_simulation.cmd` launcher retains the reference loop.
 
 ## Controls
 
+### Visual cycle timeline
+
+The slider below the viewport reviews cycle 0 through the last accepted cycle.
+The rightmost position and **Live** return to the active simulation. Reviewing
+does not rewind the simulator: edits and execution are disabled until Live is
+restored, while camera navigation remains available.
+
+Historical beads are reconstructed from each cycle's saved targets, recorded
+widths/heights, tool axes and final line fraction. They are low-resolution,
+individual nominal beads; line sweeps use a convex envelope through sampled
+poses. They do not reproduce the fused voxel surface or its discretization and
+must not be used for volume analysis. **Live** shows the actual DDS surface.
+Scrubbing runs no DDS simulation or isosurface extraction, stores no historical
+bead meshes and retains only the displayed reconstruction. Updates are debounced.
+
+The goal input and added-mesh poses are read from accepted-cycle metadata.
+Cycle 0 uses the scene before the first accepted batch. Changes made after the
+last accepted cycle appear in Live. Goal inputs are snapshotted once per unique
+file so visual history also survives Save/Open state. Older sessions can be
+reviewed when their recorded input files are still available.
+
+### Calculate field (first sketch)
+
+Pause and wait for the current operation to finish, then open **Calculate
+field…**. The editor uses the current environment, added STLs and accepted
+beads as placement context. Editing or cancelling does not change the session.
+
+1. Use **Load goal mesh…** for OBJ, STL or PLY; choose its units before loading.
+   **Open field definition…** reopens an editor NPZ with its embedded geometry,
+   settings, transform and seeds, even if the original mesh file is unavailable.
+2. Position the goal with XYZ translation in mm and Euler rotation in degrees,
+   or select **Move mesh** and drag the translation handles/rotation rings.
+   Rotations in the numeric controls use the mesh centroid as their pivot.
+3. Set **Loop subdivision** before selecting seeds. Changing resolution clears
+   the seeds. In **Select seeds**, left-click a vertex to Toggle/Add/Remove it.
+   A positive selection radius selects nearby vertices in 3D; it can include
+   the opposite side of a thin object. **Select bottom band** is a quick start.
+   For continuous painting, choose **Paint seeds**, set **Selection radius**,
+   and drag over the goal. **Left-click/drag always adds seeds**;
+   **right-click/drag always removes seeds**. Painting over selected vertices
+   with the left button retains them. The ring shows the world-space radius
+   and turns red while erasing. The 3D brush includes back-side vertices within
+   its radius. Click-selection options do not affect the brush. Switch to
+   **Inspect** to orbit with right-drag. Painting updates the seed overlay without
+   rebuilding the scene; calculate a new preview when finished.
+4. Set the **Heat time coefficient** and optional field inversion, then click
+   **Calculate preview**. Each connected mesh component needs a seed. Colors
+   show normalized heat, blue arrows show its gradient, green spheres mark
+   seeds, and the cyan line is phi=0 against the current scene. The solve runs
+   in a worker thread. Rigid placement changes retain the intrinsic solution;
+   calculate again to update the phi preview.
+5. **Save and use…** writes a compatible, self-contained NPZ and loads a
+   content-hashed session copy. The field must intersect the current scene.
+   Accepted beads, environment, cycle count and camera are retained. The next
+   preview uses the new goal. If width-field mode was active, it switches to
+   Fixed; select a matching width map before enabling Field mode on the new goal.
+
+**Save defaults** retains the chosen input for the next launch. **Save state**
+retains the active editable field together with the simulation. Field changes
+are recorded in the session's `field_changes.json`. Rectangle selection,
+independent orientation and volume-aware extrusion are tracked in
+`PLANNED_IMPROVEMENTS.md`.
+
 ### Adding an STL between cycles
 
 Pause the run and wait for the current operation to finish. In **Scene inputs**,
@@ -37,6 +100,15 @@ same raycasting scene even if the original STL has moved or been deleted.
 **Export** includes the combined scene mesh and the scene manifest. Start a
 new session to reset added meshes. **Save defaults** keeps startup preferences;
 use **Save state** to retain inserted geometry.
+
+Use **Move added mesh…** to reposition an imported STL between cycles. Select
+the mesh, edit XYZ translation (mm) / rotation (degrees), or drag its 3D
+handles and rings. **Apply placement** replaces its old pose in the environment
+and invalidates the preview so raycasting is recomputed. Other meshes,
+accepted beads, cycle count and the main camera are retained. **Cancel**
+discards the preview; switching the selected mesh also discards unapplied edits.
+**Reset to imported placement** restores the original STL placement. Save/Open
+state includes applied transforms; the source STL file is never rewritten.
 
 ### Editing startup defaults
 

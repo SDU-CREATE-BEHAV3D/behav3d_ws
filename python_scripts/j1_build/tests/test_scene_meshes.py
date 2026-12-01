@@ -156,6 +156,46 @@ class SceneMeshTests(unittest.TestCase):
         self.assertEqual(len(restored.scene_meshes), 2)
         self.assertAlmostEqual(self.height(restored), -.14, delta=.00015)
 
+    def test_move_updates_raycast_without_ghosts_and_survives_state_restore(self):
+        s = self.session()
+        s.accept(s.prepare(PARAMETERS).token)
+        source = self.box()
+        s.add_scene_mesh(source)
+        preview = s.prepare(PARAMETERS)
+        simulator, result, surface = s.simulator, s.result, s.surface
+        history = s.target_history.path.read_bytes()
+        transform = np.eye(4)
+        transform[2, 3] = .02
+        s.move_scene_mesh(0, transform)
+        self.assertIs(s.simulator, simulator)
+        self.assertIs(s.result, result)
+        self.assertIs(s.surface, surface)
+        self.assertEqual(s.revision, 1)
+        self.assertEqual(s.target_history.path.read_bytes(), history)
+        self.assertAlmostEqual(self.height(s, x=.16), -.12, delta=.00015)
+        with self.assertRaises(ValueError):
+            s.accept(preview.token)
+        manifest = (s.output / "scene_meshes.json").read_bytes()
+        with self.assertRaises(ValueError):
+            s.move_scene_mesh(0, np.diag([2., 1., 1., 1.]))
+        self.assertEqual((s.output / "scene_meshes.json").read_bytes(), manifest)
+        state = save_state(s, self.root / "moved.b3dstate", PARAMETERS, VIEW)
+        source.unlink()
+        restored, _, _ = load_state(state, self.paths)
+        self.assertAlmostEqual(self.height(restored, x=.16), -.12, delta=.00015)
+        np.testing.assert_array_equal(restored.scene_meshes[0]["transform"], transform)
+        np.testing.assert_array_equal(restored.result.implicit_field, result.implicit_field)
+        shifted = transform.copy()
+        shifted[0, 3] = 1.
+        restored.move_scene_mesh(0, shifted)
+        self.assertLess(self.height(restored, x=.16), -.15, "Old mesh placement must be removed")
+        self.assertGreater(restored.prepare(PARAMETERS).targets.count, 0)
+        # A newly imported object retains its own independent placement.
+        restored.add_scene_mesh(self.box("second.stl", top=-130))
+        restored.move_scene_mesh(0, np.eye(4))
+        self.assertAlmostEqual(self.height(restored, x=.16), -.13, delta=.00015)
+        self.assertEqual(len(restored.scene_meshes), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
