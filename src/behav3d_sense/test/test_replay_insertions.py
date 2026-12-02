@@ -4,9 +4,33 @@ from types import SimpleNamespace
 import unittest
 
 import numpy as np
+import open3d as o3d
 import yaml
 
 from behav3d_sense.reconstruct import replay_insertions
+
+
+def test_replay_prefers_only_colored_triangle_mesh_over_historic_stl(tmp_path):
+    expected = []
+    mesh = o3d.geometry.TriangleMesh.create_box()
+    cloud = o3d.geometry.PointCloud(mesh.vertices).paint_uniform_color([1, 0, 0])
+    for cycle in (1, 2, 3, 4):
+        folder = tmp_path / "field_loop" / f"cycle_{cycle:04d}"
+        reconstruction = folder / "scan" / "reconstruct"
+        reconstruction.mkdir(parents=True)
+        stl = reconstruction / "tsdf_surface_mesh.stl"
+        ply = reconstruction / "tsdf_surface_mesh.ply"
+        if cycle != 1:
+            stl.touch()
+        if cycle == 3:
+            assert o3d.io.write_point_cloud(str(ply), cloud)
+        else:
+            if cycle == 4:
+                mesh.paint_uniform_color([1, 0, 0])
+            assert o3d.io.write_triangle_mesh(str(ply), mesh)
+        expected.append((cycle, folder, stl if cycle in (2, 3) else ply))
+
+    assert replay_insertions._cycle_meshes(tmp_path) == expected
 
 
 class ReplayInsertionTests(unittest.TestCase):

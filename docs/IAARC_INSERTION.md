@@ -26,10 +26,19 @@ mesh paths, coordinate frame, and units. The insert file also holds earlier
 insert surfaces retained during the current run. The clay file holds the
 remaining foreground. Paths are local to the node's filesystem.
 
+The J1 reconstruction profile uses calibrated RGB-D rectification by default.
+It attaches measured RGB to the TSDF mesh vertices and removes small disconnected
+triangle components before export. The reconstruction service returns
+`tsdf_surface_mesh.ply` as its metric mesh. Both insertion exports preserve
+those vertex colours. An accumulated insert that mixes coloured and legacy
+uncoloured surfaces uses neutral grey for the legacy vertices.
+
 Other cycles write a status record only. `last_insert_report` points to the most
 recent event in the run. `baseline`, `deposition_unknown`, and `table_unknown`
 identify insufficient comparison evidence. The full TSDF scene continues to
-feed target generation and the existing RViz display.
+feed target generation and the existing RViz display. The world mesh marker
+renders the combined triangle surface with its measured vertex colours.
+The insertion event makes the two separate PLY files available by path.
 
 ## Validate an archived run through ROS 2
 
@@ -48,7 +57,8 @@ PYTHONPATH="$PWD/src/behav3d_sense:$PYTHONPATH" python3 \
 ```
 
 The archive should include `field_loop/cycle_NNNN/scan/reconstruct/` with
-`tsdf_surface_mesh.stl` or the PLY equivalent and its `table_plane.json`. The
+a triangle mesh and its `table_plane.json`. Replay prefers the vertex-coloured
+`tsdf_surface_mesh.ply` when available and supports archived STL files. The
 preceding cycle supplies its target YAML and saved runtime config. The
 millimetre override is for the older Group 2 archive. The report lists the
 received messages, validates that the separated meshes exist by the time the

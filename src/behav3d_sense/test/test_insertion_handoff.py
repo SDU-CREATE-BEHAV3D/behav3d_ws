@@ -23,6 +23,8 @@ def _write(path, mesh):
 def test_replay_writes_two_scan_frame_meshes(tmp_path):
     wall = _surface((0.20, 0.05, 0.08), (0.0, 0.0, 0.0))
     lintel = _surface((0.12, 0.04, 0.03), (0.20, 0.0, 0.06))
+    wall.paint_uniform_color([0.6, 0.4, 0.2])
+    lintel.paint_uniform_color([0.2, 0.4, 0.6])
     output = tmp_path / "replay"
     before = _write(tmp_path / "before.ply", wall)
     after = _write(tmp_path / "after.ply", wall + lintel)
@@ -39,8 +41,46 @@ def test_replay_writes_two_scan_frame_meshes(tmp_path):
     insert = o3d.io.read_triangle_mesh(str(report_path.parent / report["insert_mesh"]))
     clay = o3d.io.read_triangle_mesh(str(report_path.parent / report["clay_mesh"]))
     assert insert.has_triangles() and clay.has_triangles()
+    assert insert.has_vertex_colors() and clay.has_vertex_colors()
     assert len(insert.triangles) + len(clay.triangles) == len((wall + lintel).triangles)
     assert np.asarray(insert.vertices)[:, 0].mean() > 0.20
+    np.testing.assert_array_equal(np.asarray(insert.vertex_colors)[0], [0.2, 0.4, 0.6])
+    np.testing.assert_array_equal(np.asarray(clay.vertex_colors)[0], [0.6, 0.4, 0.2])
+
+
+@pytest.mark.parametrize("first_colored", [True, False])
+def test_tracker_keeps_measured_colors_across_colored_and_uncolored_events(tmp_path, first_colored):
+    wall = _surface((0.20, 0.05, 0.08), (0.0, 0.0, 0.0))
+    right = _surface((0.12, 0.04, 0.03), (0.22, 0.0, 0.06))
+    left = _surface((0.12, 0.04, 0.03), (-0.14, 0.0, 0.06))
+    first_scan = wall + right
+    second_scan = first_scan + left
+    measured = [0.2, 0.4, 0.6]
+    (first_scan if first_colored else second_scan).paint_uniform_color(measured)
+
+    tracker = InsertionTracker(event_meshes_only=True)
+    tracker.seed_baseline(_write(tmp_path / "baseline.ply", wall))
+    for cycle, scan in enumerate((first_scan, second_scan), start=1):
+        output = tmp_path / f"cycle{cycle}"
+        event = tracker.observe(
+            _write(tmp_path / f"scan{cycle}.ply", scan),
+            expected_segments_m=np.empty((0, 2, 3)),
+            output_dir=output,
+        )
+        assert event["insertion_detected"]
+
+    insert = o3d.io.read_triangle_mesh(str(output / event["insert_mesh"]))
+    assert insert.has_vertex_colors()
+    vertices = np.asarray(insert.vertices)
+    colors = np.asarray(insert.vertex_colors)
+    for label, expected in (
+        (vertices[:, 0] > 0.20, measured if first_colored else [0.5] * 3),
+        (vertices[:, 0] < 0.00, [0.5] * 3 if first_colored else measured),
+    ):
+        assert np.any(label)
+        np.testing.assert_allclose(
+            colors[label], np.tile(expected, (np.count_nonzero(label), 1)), atol=0.5 / 255,
+        )
 
 
 def test_tracker_retains_insert_across_normal_print_and_unknown_interval(tmp_path):

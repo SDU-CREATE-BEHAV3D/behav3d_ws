@@ -64,6 +64,20 @@ def _face_subset(
     return subset
 
 
+def _merge_inserts(
+    retained: o3d.geometry.TriangleMesh, new: o3d.geometry.TriangleMesh,
+) -> o3d.geometry.TriangleMesh:
+    # Open3D drops both color arrays if either mesh lacks colors. Give only the
+    # uncolored mesh neutral gray so that the measured RGB samples survive.
+    retained_colored = retained.has_vertex_colors()
+    new_colored = new.has_vertex_colors()
+    if retained_colored and not new_colored:
+        new = o3d.geometry.TriangleMesh(new).paint_uniform_color([0.5, 0.5, 0.5])
+    elif new_colored and not retained_colored:
+        retained = o3d.geometry.TriangleMesh(retained).paint_uniform_color([0.5, 0.5, 0.5])
+    return retained + new
+
+
 def _write_scene(
     output_dir: Path,
     report: dict,
@@ -180,7 +194,7 @@ class InsertionTracker:
         new_insert = _face_subset(mesh, result.new_faces)
         insert = known_insert
         if new_insert is not None:
-            insert = new_insert if known_insert is None else known_insert + new_insert
+            insert = new_insert if known_insert is None else _merge_inserts(known_insert, new_insert)
         if table_unknown:
             status = "table_unknown"
         elif previous is None:

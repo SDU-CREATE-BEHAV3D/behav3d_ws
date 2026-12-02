@@ -69,6 +69,15 @@ def load_expected_segments(
     return origins @ export_rotation
 
 
+def _has_mesh_colors(path: Path) -> bool:
+    from .insertion import _read_mesh
+
+    try:
+        return _read_mesh(path).has_vertex_colors()
+    except ValueError:
+        return False
+
+
 def _cycle_meshes(run_dir: Path) -> list[tuple[int, Path, Path]]:
     cycle_root = run_dir / "field_loop"
     if not cycle_root.is_dir():
@@ -85,11 +94,12 @@ def _cycle_meshes(run_dir: Path) -> list[tuple[int, Path, Path]]:
             raise ValueError(f"Multiple archive folders for cycle {number}")
         seen.add(number)
         reconstruction = folder / "scan" / "reconstruct"
-        for extension in ("stl", "ply"):
-            mesh = reconstruction / f"tsdf_surface_mesh.{extension}"
-            if mesh.is_file():
-                cycles.append((number, folder, mesh))
-                break
+        ply = reconstruction / "tsdf_surface_mesh.ply"
+        stl = reconstruction / "tsdf_surface_mesh.stl"
+        if ply.is_file() and (not stl.is_file() or _has_mesh_colors(ply)):
+            cycles.append((number, folder, ply))
+        elif stl.is_file():
+            cycles.append((number, folder, stl))
     return sorted(cycles)
 
 
