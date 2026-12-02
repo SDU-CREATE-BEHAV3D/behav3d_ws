@@ -106,6 +106,9 @@ print_field_oriented_sequence:
 
     # Reconstruction + world mesh
     run_reconstruction: true
+    # Compare consecutive reconstructions and export the segmented surfaces.
+    insertion_detection_enabled: true
+    insertion_scan_frame_id: ur20_base_link
     reconstruct_device: CPU:0
     reconstruct_request_timeout_s: 10.0
     wait_reconstruction_outputs: true

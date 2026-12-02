@@ -1,0 +1,99 @@
+"""Verify the persisted insertion handoff with real Open3D meshes."""
+
+import json
+
+import numpy as np
+import open3d as o3d
+import pytest
+
+from behav3d_sense.reconstruct.insertion import InsertionTracker
+from behav3d_sense.reconstruct.replay_insertions import main
+
+
+def _surface(size, offset):
+    mesh = o3d.geometry.TriangleMesh.create_box(*size)
+    return mesh.translate(offset).subdivide_midpoint(4)
+
+
+def _write(path, mesh):
+    assert o3d.io.write_triangle_mesh(str(path), mesh)
+    return path
+
+
+def test_replay_writes_two_scan_frame_meshes(tmp_path):
+    wall = _surface((0.20, 0.05, 0.08), (0.0, 0.0, 0.0))
+    lintel = _surface((0.12, 0.04, 0.03), (0.20, 0.0, 0.06))
+    output = tmp_path / "replay"
+    before = _write(tmp_path / "before.ply", wall)
+    after = _write(tmp_path / "after.ply", wall + lintel)
+
+    assert main(["pair", str(before), str(after), "--no-deposition", "--output-dir", str(output)]) == 0
+
+    records = json.loads((output / "replay.json").read_text())["scans"]
+    assert [row["status"] for row in records] == ["baseline", "insertion_detected"]
+    report_path = output / records[1]["report_path"]
+    report = json.loads(report_path.read_text())
+    assert report["frame_id"] == "ur20_base_link"
+    assert report["coordinate_units"] == "m"
+    assert report["new_component_count"] == 1
+    insert = o3d.io.read_triangle_mesh(str(report_path.parent / report["insert_mesh"]))
+    clay = o3d.io.read_triangle_mesh(str(report_path.parent / report["clay_mesh"]))
+    assert insert.has_triangles() and clay.has_triangles()
+    assert len(insert.triangles) + len(clay.triangles) == len((wall + lintel).triangles)
+    assert np.asarray(insert.vertices)[:, 0].mean() > 0.20
+
+
+def test_tracker_retains_insert_across_normal_print_and_unknown_interval(tmp_path):
+    wall = _surface((0.20, 0.05, 0.08), (0.0, 0.0, 0.0))
+    lintel = _surface((0.12, 0.04, 0.03), (0.20, 0.0, 0.06))
+    bead = _surface((0.026, 0.026, 0.012), (0.05, 0.01, 0.08))
+    scan = wall + lintel
+    tracker = InsertionTracker()
+    baseline = _write(tmp_path / "before.ply", wall)
+    tracker.seed_baseline(baseline)
+    tracked = tracker.observe(
+        _write(tmp_path / "object.ply", scan),
+        expected_segments_m=np.empty((0, 2, 3)),
+        output_dir=tmp_path / "cycle1",
+    )
+    deposit = np.array([[[0.063, 0.023, 0.08], [0.063, 0.023, 0.08]]])
+    second = tracker.observe(
+        _write(tmp_path / "deposit.ply", scan + bead),
+        expected_segments_m=deposit,
+        output_dir=tmp_path / "cycle2",
+    )
+    third = tracker.observe(
+        _write(tmp_path / "unknown.ply", scan + bead),
+        expected_segments_m=None,
+        output_dir=tmp_path / "cycle3",
+    )
+    assert tracked["insertion_detected"]
+    assert second["status"] == "no_insertion"
+    assert third["status"] == "deposition_unknown"
+    assert third["insert_mesh"] == "insert.ply"
+    assert not (tmp_path / "insertion").exists()
+    tracker.forget_baseline()
+    fourth = tracker.observe(
+        _write(tmp_path / "next.ply", scan + bead),
+        expected_segments_m=deposit,
+        output_dir=tmp_path / "cycle4",
+    )
+    assert fourth["status"] == "baseline"
+    assert fourth["insert_mesh"] == "insert.ply"
+
+
+def test_failed_export_keeps_prior_scan_and_output(tmp_path):
+    wall = _surface((0.20, 0.05, 0.08), (0.0, 0.0, 0.0))
+    before = _write(tmp_path / "before.ply", wall)
+    second = _write(tmp_path / "second.ply", wall)
+    tracker = InsertionTracker()
+    tracker.seed_baseline(before)
+    occupied = tmp_path / "occupied"
+    occupied.mkdir()
+    (occupied / "keep").touch()
+
+    with pytest.raises(FileExistsError):
+        tracker.observe(second, expected_segments_m=None, output_dir=occupied)
+    report = tracker.observe(second, expected_segments_m=None, output_dir=tmp_path / "ok")
+    assert report["previous_scan_mesh"] == str(before)
+    assert list(occupied.iterdir()) == [occupied / "keep"]

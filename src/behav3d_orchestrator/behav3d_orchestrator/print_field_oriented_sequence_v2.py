@@ -51,6 +51,7 @@ class PrintFieldOrientedSequenceV2Node(Node):
         self.print_session = PrintSession(self)
         self.scan_session = ScanSession(self)
         self.contour_offset_logger = ContourOffsetLogger()
+        self._insertion_tracker = None
         self.control_pause = self.session.control_pause
 
         self._worker = threading.Thread(target=self._run, daemon=True)
@@ -318,6 +319,8 @@ class PrintFieldOrientedSequenceV2Node(Node):
                             tsdf_aabb_crop_min=rt.tsdf_aabb_crop_min,
                             tsdf_aabb_crop_max=rt.tsdf_aabb_crop_max,
                             tsdf_param_update_timeout_s=rt.tsdf_param_update_timeout_s,
+                            insertion_enabled=rt.insertion_detection_enabled,
+                            insertion_frame_id=rt.insertion_scan_frame_id,
                         )
                         if not self._wait_if_control_paused(f"after reconstruction for pre_scan_for_{cycle_tag}"):
                             return
@@ -384,6 +387,8 @@ class PrintFieldOrientedSequenceV2Node(Node):
                         tsdf_aabb_crop_min=rt.tsdf_aabb_crop_min,
                         tsdf_aabb_crop_max=rt.tsdf_aabb_crop_max,
                         tsdf_param_update_timeout_s=rt.tsdf_param_update_timeout_s,
+                        insertion_enabled=rt.insertion_detection_enabled,
+                        insertion_frame_id=rt.insertion_scan_frame_id,
                     )
                     if not self._wait_if_control_paused("after bootstrap reconstruction"):
                         return
@@ -556,6 +561,12 @@ class PrintFieldOrientedSequenceV2Node(Node):
                     timeout_s=rt.field_position_param_timeout_s,
                 )
 
+                scan_to_world_yaw_deg = rt.oriented_base_to_world_yaw_deg
+                printed_bead_width_mm = (
+                    rt.candidate_bead_width_max_mm
+                    if rt.candidate_width_mode == "field" else rt.candidate_bead_width_mm
+                )
+                printed_bead_height_mm = rt.candidate_bead_height_mm
                 cand_res = self.session.run_sync(
                         self.session.field.generate_print_candidates(
                             use_latest=rt.candidate_use_latest,
@@ -953,6 +964,14 @@ class PrintFieldOrientedSequenceV2Node(Node):
                         break
 
                 if rt.enable_scan and rt.run_reconstruction:
+                    expected_print_paths = None
+                    if rt.insertion_detection_enabled:
+                        expected_print_paths = self._printed_deposition_paths(
+                            print_res,
+                            segments=use_segments,
+                            scan_frame_id=rt.insertion_scan_frame_id,
+                            scan_to_world_yaw_deg=scan_to_world_yaw_deg,
+                        )
                     mesh_path, rgb_ply_path = self._run_reconstruction_for_scan(
                         session_path=run_session_arg,
                         scan_folder=next_cycle_scan_folder,
@@ -972,10 +991,20 @@ class PrintFieldOrientedSequenceV2Node(Node):
                         tsdf_aabb_crop_min=rt.tsdf_aabb_crop_min,
                         tsdf_aabb_crop_max=rt.tsdf_aabb_crop_max,
                         tsdf_param_update_timeout_s=rt.tsdf_param_update_timeout_s,
+                        insertion_enabled=rt.insertion_detection_enabled,
+                        insertion_frame_id=rt.insertion_scan_frame_id,
+                        insertion_expected_paths_m=expected_print_paths,
+                        insertion_bead_width_mm=printed_bead_width_mm,
+                        insertion_bead_height_mm=printed_bead_height_mm,
+                        insertion_baseline_path=(
+                            mesh_path if print_cycle_index == 1 and rt.skip_bootstrap_scan_and_init else ""
+                        ),
                     )
                     if not self._wait_if_control_paused(f"after reconstruction for scan_for_{next_cycle_tag}"):
                         break
                 else:
+                    if self._insertion_tracker is not None:
+                        self._insertion_tracker.forget_baseline()
                     log.warn(
                         "[print_field_oriented] run_reconstruction=False after scan; "
                         "next cycle will reuse previous scan mesh unless candidate_scan_mesh_path is set."
@@ -1220,6 +1249,78 @@ class PrintFieldOrientedSequenceV2Node(Node):
             "clear_markers_after": self._cfg_bool(cfg, "scan_clear_markers_after"),
         }
 
+    @staticmethod
+    def _printed_deposition_paths(
+        print_result: dict, *, segments: bool, scan_frame_id: str, scan_to_world_yaw_deg: float,
+    ) -> np.ndarray | None:
+        """Map completed print actions to deposition paths in the TSDF frame."""
+        targets = print_result.get("printed_targets")
+        printed = print_result.get("printed")
+        size = 2 if segments else 1
+        if not isinstance(printed, int) or not isinstance(targets, (list, tuple)):
+            return None
+        if print_result.get("skipped", 0) or len(targets) != size * printed:
+            return None
+        if not targets:
+            return np.empty((0, 2, 3), dtype=np.float64)
+        frames = {target.header.frame_id for target in targets}
+        points = np.asarray([
+            (target.pose.position.x, target.pose.position.y, target.pose.position.z)
+            for target in targets
+        ], dtype=np.float64)
+        if not np.all(np.isfinite(points)):
+            return None
+        if frames == {"world"} and scan_frame_id != "world":
+            if not np.isfinite(scan_to_world_yaw_deg) or abs(scan_to_world_yaw_deg) < 1e-12:
+                return None
+            angle = np.deg2rad(scan_to_world_yaw_deg)
+            cosine, sine = np.cos(angle), np.sin(angle)
+            points[:, :2] = points[:, :2] @ np.array([[cosine, -sine], [sine, cosine]])
+        elif frames != {scan_frame_id}:
+            return None
+        if segments:
+            return points.reshape(-1, 2, 3)
+        return np.repeat(points[:, None, :], 2, axis=1)
+
+    def _record_insertion(
+        self, mesh_path: str, *, frame_id: str, expected_paths_m: np.ndarray | None,
+        bead_width_mm: float | None, bead_height_mm: float | None, baseline_path: str,
+    ) -> None:
+        log = self.get_logger()
+        try:
+            from behav3d_sense.reconstruct.insertion import (
+                InsertionTracker, expected_deposition_radius_m,
+            )
+
+            if self._insertion_tracker is None:
+                self._insertion_tracker = InsertionTracker()
+                if baseline_path:
+                    self._insertion_tracker.seed_baseline(baseline_path, frame_id=frame_id)
+            expected_radius_m = None
+            if bead_width_mm is not None and bead_height_mm is not None:
+                expected_radius_m = expected_deposition_radius_m(
+                    bead_width_mm, bead_height_mm,
+                    self._insertion_tracker.config.change_distance_m,
+                )
+            if not mesh_path:
+                raise ValueError("Reconstruction returned no surface mesh.")
+            report = self._insertion_tracker.observe(
+                mesh_path,
+                expected_segments_m=expected_paths_m,
+                expected_radius_m=expected_radius_m,
+                frame_id=frame_id,
+            )
+            report_path = Path(mesh_path).parent / "insertion" / "insertion.json"
+            log.info(
+                "[insertion] "
+                f"status={report['status']} new_components={report['new_component_count']} "
+                f"result='{report_path}'"
+            )
+        except Exception as exc:
+            if self._insertion_tracker is not None:
+                self._insertion_tracker.forget_baseline()
+            log.warn(f"[insertion] No result for '{mesh_path}': {exc}")
+
     def _run_reconstruction_for_scan(
         self,
         *,
@@ -1241,13 +1342,19 @@ class PrintFieldOrientedSequenceV2Node(Node):
         tsdf_aabb_crop_min: List[float],
         tsdf_aabb_crop_max: List[float],
         tsdf_param_update_timeout_s: float,
+        insertion_enabled: bool,
+        insertion_frame_id: str,
+        insertion_expected_paths_m: np.ndarray | None = None,
+        insertion_bead_width_mm: float | None = None,
+        insertion_bead_height_mm: float | None = None,
+        insertion_baseline_path: str = "",
     ) -> tuple[str, str]:
         rec = self.scan_session.run_reconstruction_for_scan(
             scan_folder=scan_folder,
             session_path=session_path,
             reconstruct_device=reconstruct_device,
             reconstruct_request_timeout_s=reconstruct_request_timeout_s,
-            wait_reconstruction_outputs=wait_reconstruction_outputs,
+            wait_reconstruction_outputs=wait_reconstruction_outputs or insertion_enabled,
             color_to_depth_wait_timeout_s=color_to_depth_wait_timeout_s,
             tsdf_wait_timeout_s=tsdf_wait_timeout_s,
             mesh_prefer=mesh_prefer,
@@ -1267,7 +1374,19 @@ class PrintFieldOrientedSequenceV2Node(Node):
             raise RuntimeError(
                 f"reconstruction failed at stage={rec.get('stage')}: {rec.get('error', 'unknown')}"
             )
-        return str(rec.get("mesh_path", "")).strip(), str(rec.get("rgb_ply_path", "")).strip()
+        mesh_path = str(rec.get("mesh_path", "")).strip()
+        if insertion_enabled:
+            self._record_insertion(
+                mesh_path,
+                frame_id=insertion_frame_id,
+                expected_paths_m=insertion_expected_paths_m,
+                bead_width_mm=insertion_bead_width_mm,
+                bead_height_mm=insertion_bead_height_mm,
+                baseline_path=insertion_baseline_path,
+            )
+        elif self._insertion_tracker is not None:
+            self._insertion_tracker.forget_baseline()
+        return mesh_path, str(rec.get("rgb_ply_path", "")).strip()
 
     def _set_fields_node_positioning_params(
         self,
@@ -1393,6 +1512,12 @@ class PrintFieldOrientedSequenceV2Node(Node):
         prompt_before_scan = self._cfg_bool(cfg, "prompt_before_scan")
         enable_scan = self._cfg_bool(cfg, "enable_scan")
         contour_offset_estimation = self._cfg_bool(cfg, "contour_offset_estimation")
+        insertion_detection_enabled = self._cfg_bool(
+            {"insertion_detection_enabled": True, **cfg}, "insertion_detection_enabled"
+        )
+        insertion_scan_frame_id = self._cfg_str(
+            {"insertion_scan_frame_id": "ur20_base_link", **cfg}, "insertion_scan_frame_id"
+        )
 
         frame_id = self._cfg_str(cfg, "frame_id")
         scan_eef_link = self._cfg_str(cfg, "scan_eef_link")
@@ -1600,6 +1725,8 @@ class PrintFieldOrientedSequenceV2Node(Node):
             'prompt_before_scan',
             'enable_scan',
             'contour_offset_estimation',
+            'insertion_detection_enabled',
+            'insertion_scan_frame_id',
             'frame_id',
             'scan_eef_link',
             'scan_type',
