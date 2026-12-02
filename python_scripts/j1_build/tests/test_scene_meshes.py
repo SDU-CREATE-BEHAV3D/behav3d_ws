@@ -17,6 +17,7 @@ from workbench.app import paths
 ROOT, _ = paths()
 from workbench.config import InputOptions, Parameters, SimulationOptions, DisplayOptions
 from workbench.session import Session
+from workbench.placement import placement_matrix, placement_components, placement_transform
 from workbench.state import save_state, load_state
 from lib_scalar.compute_phi_mask import make_scan_scene, query_scan_z_with_vertical_rays
 
@@ -56,6 +57,101 @@ class SceneMeshTests(unittest.TestCase):
         heights, hits = query_scan_z_with_vertical_rays(scene, np.array([[x, y, 0.]]), top)
         self.assertTrue(hits[0])
         return heights[0]
+
+    def test_uniform_scale_changes_raycast_and_survives_state_and_clear_beads(self):
+        s = self.session()
+        s.accept(s.prepare(PARAMETERS).token)
+        field = s.result.implicit_field.copy()
+        s.add_scene_mesh(self.box())
+        from workbench.scene_inputs import load_scene_mesh
+        mesh = load_scene_mesh(s.scene_meshes[0]["path"], .001)
+        vertices = np.asarray(mesh.vertices)
+        matrix = placement_matrix(vertices, (0, 0, 20), (0, 0, 0), 2.)
+        s.move_scene_mesh(0, matrix)
+        self.assertAlmostEqual(self.height(s), -.1175, delta=.00015)
+        np.testing.assert_array_equal(s.result.implicit_field, field)
+        xyz, angles, scale = placement_components(vertices, matrix)
+        np.testing.assert_allclose(xyz, [0, 0, 20])
+        np.testing.assert_allclose(angles, 0)
+        np.testing.assert_allclose(scale, 2.)
+        state = self.root / "scaled.b3dstate"
+        save_state(s, state, PARAMETERS, VIEW)
+        loaded, _, _ = load_state(state, self.paths)
+        self.assertAlmostEqual(self.height(loaded), -.1175, delta=.00015)
+        cleared = loaded.without_beads()
+        np.testing.assert_array_equal(cleared.scene_meshes[0]["transform"], matrix)
+        self.assertAlmostEqual(self.height(cleared), -.1175, delta=.00015)
+        shear = np.eye(4)
+        shear[0, 1] = .2
+        for invalid in (shear, np.diag([-1., -1, -1, 1]), np.diag([0., 0, 0, 1])):
+            with self.assertRaises(ValueError):
+                placement_transform(invalid)
+
+    def test_nonuniform_scale_with_rotation_preserves_axes_and_updates_raycast(self):
+        s = self.session()
+        s.add_scene_mesh(self.box())
+        from workbench.scene_inputs import load_scene_mesh
+        mesh = load_scene_mesh(s.scene_meshes[0]["path"], .001)
+        vertices = np.asarray(mesh.vertices)
+        matrix = placement_matrix(vertices, (0, 0, 20), (0, 0, 22), [1.2, .7, 3.])
+        xyz, angles, scale = placement_components(vertices, matrix)
+        np.testing.assert_allclose(xyz, [0, 0, 20], atol=1e-12)
+        np.testing.assert_allclose(angles, [0, 0, 22])
+        np.testing.assert_allclose(scale, [1.2, .7, 3.])
+        np.testing.assert_allclose(placement_matrix(vertices, xyz, angles, scale), matrix)
+        s.move_scene_mesh(0, matrix)
+        self.assertAlmostEqual(self.height(s), -.115, delta=.00015)
+        state = self.root / "nonuniform.b3dstate"
+        save_state(s, state, PARAMETERS, VIEW)
+        loaded, _, _ = load_state(state, self.paths)
+        np.testing.assert_allclose(loaded.scene_meshes[0]["transform"], matrix)
+        self.assertAlmostEqual(self.height(loaded.without_beads()), -.115, delta=.00015)
+
+    def test_clear_beads_keeps_scene_goal_and_held_field_in_a_new_run(self):
+        s = self.session()
+        parameters = replace(PARAMETERS, mode="contour_heat_lift", orientation_auto_update=False)
+        s.accept(s.prepare(parameters).token)
+        s.add_scene_mesh(self.box())
+        matrix = np.eye(4)
+        matrix[:3, 3] = [.005, 0, .01]
+        s.move_scene_mesh(0, matrix)
+        old_history = (s.output / "history.jsonl").read_bytes()
+        old_yaml = s.target_history.path.read_bytes()
+        old_height = self.height(s)
+        restarted = s.without_beads()
+        self.assertNotEqual(restarted.output, s.output)
+        self.assertEqual(restarted.revision, 0)
+        self.assertEqual(restarted.history, [])
+        self.assertEqual(restarted.target_history.count, 0)
+        self.assertIsNone(restarted.result)
+        self.assertIsNone(restarted.simulator)
+        self.assertTrue(restarted.surface.is_empty)
+        self.assertEqual(restarted.field_path, s.field_path)
+        self.assertEqual(restarted.scan_path, s.scan_path)
+        self.assertEqual(restarted.options, s.options)
+        np.testing.assert_array_equal(np.asarray(restarted.current_scan.vertices), np.asarray(s.base.vertices))
+        self.assertAlmostEqual(self.height(restarted), old_height)
+        self.assertEqual(len(restarted.scene_meshes), 1)
+        self.assertEqual(restarted.scene_meshes[0]["added_after_cycle"], 0)
+        self.assertEqual(restarted.scene_meshes[0]["moved_after_cycle"], 0)
+        np.testing.assert_array_equal(restarted.scene_meshes[0]["transform"], matrix)
+        self.assertTrue(Path(restarted.scene_meshes[0]["path"]).is_relative_to(restarted.output))
+        np.testing.assert_array_equal(restarted.held_orientation.vectors, s.held_orientation.vectors)
+        version = s.held_orientation_metadata["field_version"]
+        preview = restarted.prepare(parameters)
+        self.assertEqual(preview.input_metadata["orientation"]["field_version"], version)
+        state = self.root / "cleared.b3dstate"
+        save_state(restarted, state, parameters, VIEW)
+        loaded, saved, _ = load_state(state, self.paths)
+        self.assertEqual(loaded.revision, 0)
+        self.assertEqual(saved, parameters)
+        self.assertEqual(len(loaded.scene_meshes), 1)
+        np.testing.assert_array_equal(loaded.held_orientation.vectors, restarted.held_orientation.vectors)
+        restarted.accept(preview.token)
+        self.assertEqual(restarted.revision, 1)
+        self.assertGreater(restarted.target_history.count, 0)
+        self.assertEqual((s.output / "history.jsonl").read_bytes(), old_history)
+        self.assertEqual(s.target_history.path.read_bytes(), old_yaml)
 
     def test_insert_after_cycle_preserves_dds_and_invalidates_cached_preview(self):
         s = self.session()
@@ -177,7 +273,7 @@ class SceneMeshTests(unittest.TestCase):
             s.accept(preview.token)
         manifest = (s.output / "scene_meshes.json").read_bytes()
         with self.assertRaises(ValueError):
-            s.move_scene_mesh(0, np.diag([2., 1., 1., 1.]))
+            s.move_scene_mesh(0, np.eye(4) + np.array([[0, .2, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]]))
         self.assertEqual((s.output / "scene_meshes.json").read_bytes(), manifest)
         state = save_state(s, self.root / "moved.b3dstate", PARAMETERS, VIEW)
         source.unlink()

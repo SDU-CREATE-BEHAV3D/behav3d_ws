@@ -16,6 +16,11 @@ class InputOptions:
 @dataclass(frozen=True)
 class Parameters:
     mode: str = "gradient_lift"
+    orientation_window_mm: float = 40.0
+    orientation_heat_t: float = 2000.0
+    orientation_smoothing: int = 8
+    orientation_field_displacement: bool = True
+    orientation_auto_update: bool = False
     source_spacing_mm: float = 3.0
     count: int = 7
     separation_mm: float = 38.0
@@ -39,8 +44,12 @@ class Parameters:
     line_fraction: float = 0.22
 
     def validate(self):
-        if self.mode not in {"z_lift", "gradient_lift", "gradient_walk"}:
+        if self.mode not in {"z_lift", "gradient_lift", "gradient_walk", "contour_tangent_lift", "contour_heat_lift"}:
             raise ValueError("Unsupported candidate mode")
+        if self.orientation_window_mm < 0:
+            raise ValueError("Contour averaging window must be >= 0")
+        if self.orientation_heat_t <= 0 or not 0 <= self.orientation_smoothing <= 50 or int(self.orientation_smoothing) != self.orientation_smoothing:
+            raise ValueError("Invalid orientation heat time or smoothing steps")
         if self.width_mode not in {"fixed", "field"}:
             raise ValueError("Width mode must be fixed or field")
         if self.width_mode == "field":
@@ -119,4 +128,6 @@ class DisplayOptions:
         "domain": False,
         "target_history": True, "target_preview": True,
         "target_imported": True,
+        "orientation_vectors": True, "orientation_samples": True, "orientation_tangents": False,
+        "orientation_field_vectors": True, "orientation_field_seeds": False, "orientation_heat": False,
     })

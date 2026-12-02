@@ -10,9 +10,19 @@ Implement optional workbench modules and compare their output with that baseline
    placement changes reuse the intrinsic field; resolution changes reset seeds.
    The editor supports explicit preview calculation, click/radius seed selection
    and continuous 3D brush painting: left adds, right removes, with a cursor ring.
-   The brush includes back-side vertices within its radius. Future work:
-   rectangle selection and richer placement tools.
+   The brush includes back-side vertices within its radius.
+   Move mesh now retains Rhino camera controls, follows the transformed pivot,
+   and supports uniform and local-axis non-uniform scale through cube handles
+   and numeric factors. Non-uniform goal edits invalidate heat for recalculation.
+   Future work: rectangle selection and richer placement tools.
 2. **Independent tool orientation.** Separate placement/sequence from orientation.
+   A minimal `contour_tangent_lift` experiment keeps sequence-field placement
+   and derives displacement and target axes from contour tangents and outward co-normals.
+   A configurable arc-length window averages directions within each branch;
+   local phi selects the available side. A separate `contour_heat_lift` comparison
+   mode now seeds all occupied goal vertices (finite phi <= 0), holds the field
+   until manual update, and supports source displacement.
+   No collision search is included.
    Add an optional orientation scalar or vector field, followed by a local search
    near its preferred axis. Keep the world-Z tilt limit separate from the search
    cone. Evaluate the tool geometry and approach/deposition/retract motion using

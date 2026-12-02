@@ -15,6 +15,120 @@ The existing `run_simulation.cmd` launcher retains the reference loop.
 
 ## Controls
 
+**Clear beads** restarts at cycle 0 with the current goal, scan, added mesh
+placements, parameters, display options and camera. It clears DDS deposits,
+accepted target history and the timeline for the new run. Previous output files
+remain in their session folder; the restarted run uses a new folder. Imported
+target overlays remain available. Manually held orientation fields are retained;
+automatic mode recalculates for the restarted cycle when needed. Current domain
+settings apply to the clean run. Clear beads is available in Live view between
+operations; pause a run before restarting.
+
+**Orientation · all modes** contains the shared **Clamp orientation to cone**
+switch and **Cone angle (degrees)**, measured from world +Z. The same settings
+are used across strategies; walk-specific settings are listed separately.
+
+### Contour tangent orientation (minimal experiment)
+
+Select **Mode: contour_tangent_lift**. Source sampling and priority use the
+original sequence-field selection. Both displacement and tool axes come
+directly from the interpolated phi contour;
+no orientation heat field or snapped goal-vertex seeds are calculated.
+
+Each contour segment supplies a tangent and its perpendicular within the goal
+surface (the co-normal). The existing piecewise-linear phi selects the sign
+toward available space. **Contour averaging window (mm)** averages these outward
+directions over a centered arc-length span on the same branch; default **40 mm**.
+Increase it to soften local peaks, or use **0** for the local perpendicular.
+Weights use segment lengths, so triangle density does not weight the average.
+Endpoints use the available part of the window. Closed curves wrap across the
+seam, with the window capped at half the loop length to avoid full-loop
+cancellation. Branches stop at junctions and are never averaged together.
+
+The average is projected onto the source tangent plane and any inward component
+relative to local phi is removed; cancellation falls back to the local outward
+co-normal. Each target uses its selected contour source to identify the branch,
+then lifts from that source by `bead height * direction`. The world-Z cone,
+if enabled, is applied to the source direction before displacement. The same
+axis is retained at both endpoints. Existing target rules run afterward on
+the new positions, so endpoint spacing can remove a different subset of targets.
+Candidate/path overlays, DDS previews, YAML and history use these positions.
+Undefined source directions use the legacy source axis for the lift. No collision check is implied
+by the local phi sign; phi still uses the existing vertical-clearance model.
+
+Layers **Contour orientation · vectors**, **samples**, and **tangents** show
+orange tool directions, yellow contour samples, and optional teal tangents.
+Arrows are on the contour, with a small camera-facing offset for visibility;
+they show the unclamped source directions. Source spacing controls display
+sampling as well as the existing candidate sources; the averaging window is
+independent. Goal colors continue to show sequence. Each cycle recomputes contour frames
+and reuses the goal-query acceleration structure.
+
+The heat experiment remains available separately as `contour_heat_lift`, below.
+Each mode retains its own parameters when switching; accepted target axes and
+positions remain recorded in state/history.
+
+This experiment uses one constant axis per bead and has no collision search.
+As in existing modes, YAML target Z also orients the bead in DDS; tool and
+material axes have not yet been separated. Saved target axes and parameters
+are used by state/history playback. Existing modes remain unchanged.
+
+### Occupied-vertex heat orientation (comparison)
+
+Select **Mode: contour_heat_lift**; the mode identifier is retained for existing
+settings. Its orientation heat sources are now **all occupied goal vertices**:
+finite `phi <= 0`, including the zero boundary. Missing scan readings (NaN or
+infinity) are excluded. This uses the existing vertical-clearance phi model,
+not a new DDS voxel-occupancy query. No contour sampling or nearest-vertex
+snapping is used to select these heat seeds. The implementation is isolated in
+`heat_orientation.py`; the original sequence field still selects candidates.
+**Heat time coefficient** defaults to 2000 and **Vector smoothing steps** to 8.
+Set smoothing to 0 to inspect raw heat gradients. Smoothing averages tangent
+vectors on the available side. Scalar values are not
+changed by vector smoothing, and heat solvers are cached per goal/coefficient.
+
+The field is calculated automatically on first entering this mode. With
+**Auto-update every cycle** off (default), it remains fixed across cycles,
+scene changes and mode switches. Enable that checkbox to recalculate once when
+preparing each new cycle; repeated previews within the same cycle reuse it.
+Disabling it retains the latest field. Press **Update orientation
+field** between cycles to recalculate from currently occupied vertices. Heat
+time and smoothing settings apply to the field only on
+this update; the panel identifies pending settings and the cycle of the last
+calculation. Source spacing affects candidate sampling, not these heat seeds, and
+the cone/displacement switch apply immediately to the held vectors. Replacing
+the goal automatically calculates a new field because its mesh may differ.
+A calculation with no occupied vertices remains held as an undefined field
+until updated; undefined axes fall back to the legacy direction. Unseeded
+connected components are excluded. A fully occupied component has a constant
+field and no available direction.
+
+Each calculation stores one compact NPZ in session inputs, shared by subsequent
+cycles, with its version and calculation settings recorded in history. Only
+the current field stays cached in memory. Save/open state preserves the exact
+held scalar, vectors, seeds and display mask without solving them again.
+The look-ahead operation and its control have been removed. Older settings
+ignore that parameter. A previously saved field remains held as recorded;
+the panel asks for Update if its snapshot includes look-ahead, and the next
+manual or automatic recalculation uses only local vector smoothing.
+
+By default **Use field for source displacement** is on: sample the field at
+the contour source, apply the optional world-Z cone, and displace by bead height
+along that same axis before existing target rules run. This provides a
+source-displacement comparison with `contour_tangent_lift`. Disable this option
+to reproduce the earlier final-axes-only experiment: sequence-gradient placement
+and existing target rules run first, then the field changes final target axes.
+
+Layers **Orientation field · vectors**, **seeds**, and **heat** visualize the
+unclamped smoothed field, mapped seeds, and scalar distribution. They are
+cleared when switching modes. Seeds are hidden by default and can be enabled
+independently in the layer list. Previously saved fields with contour seeds stay
+held when opened; the panel identifies them and asks for Update to use occupied
+vertices. The heat distance is still an approximation and vector averaging and
+final barycentric interpolation can still produce local artifacts. This is a
+comparison mode, with no collision search.
+Saved defaults and states retain both modes and their separate parameters.
+
 ### Visual cycle timeline
 
 The slider below the viewport reviews cycle 0 through the last accepted cycle.
@@ -47,7 +161,15 @@ beads as placement context. Editing or cancelling does not change the session.
    settings, transform and seeds, even if the original mesh file is unavailable.
 2. Position the goal with XYZ translation in mm and Euler rotation in degrees,
    or select **Move mesh** and drag the translation handles/rotation rings.
-   Rotations in the numeric controls use the mesh centroid as their pivot.
+   Drag the **magenta cube** right/up to enlarge and left/down to shrink, or
+   edit **Uniform scale factor** (1 = imported size). Colored cubes and
+   **Scale X / Y / Z** stretch individual local mesh axes, following its rotation.
+   Drag an axis cube away from the pivot to enlarge that axis and toward it to
+   shrink it. Uniform scale preserves the current axis proportions. Rotation
+   and scale use the mesh centroid as pivot; handles follow its transformed position after
+   numeric edits and completed drags. Move mesh retains Rhino navigation:
+   right-drag orbits, Shift+right pans, Ctrl+right zooms, and the wheel zooms.
+   Scale factors must be positive; shear and reflection are not supported.
 3. Set **Loop subdivision** before selecting seeds. Changing resolution clears
    the seeds. In **Select seeds**, left-click a vertex to Toggle/Add/Remove it.
    A positive selection radius selects nearby vertices in 3D; it can include
@@ -64,8 +186,11 @@ beads as placement context. Editing or cancelling does not change the session.
    **Calculate preview**. Each connected mesh component needs a seed. Colors
    show normalized heat, blue arrows show its gradient, green spheres mark
    seeds, and the cyan line is phi=0 against the current scene. The solve runs
-   in a worker thread. Rigid placement changes retain the intrinsic solution;
-   calculate again to update the phi preview.
+   in a worker thread. Translation, rotation and uniform scale retain normalized
+   heat. Non-uniform scale invalidates heat and its solver; Calculate preview
+   recomputes using the changed surface distances before Save and use is enabled.
+   Saved distances account for scale and gradient arrows remain unit directions.
+   Calculate again to update the phi preview after placement edits.
 5. **Save and use…** writes a compatible, self-contained NPZ and loads a
    content-hashed session copy. The field must intersect the current scene.
    Accepted beads, environment, cycle count and camera are retained. The next
@@ -103,12 +228,18 @@ use **Save state** to retain inserted geometry.
 
 Use **Move added mesh…** to reposition an imported STL between cycles. Select
 the mesh, edit XYZ translation (mm) / rotation (degrees), or drag its 3D
-handles and rings. **Apply placement** replaces its old pose in the environment
+handles and rings. The magenta cube and **Uniform scale factor** scale uniformly;
+colored cubes and **Scale X / Y / Z** independently stretch the rotated local
+mesh axes about the centroid. Scale factors must be positive, without shear or
+reflection. The gizmo follows placement
+edits; right-drag/Shift+right/Ctrl+right retain Rhino orbit/pan/zoom even after
+using a handle. **Apply placement** replaces its old pose in the environment
 and invalidates the preview so raycasting is recomputed. Other meshes,
 accepted beads, cycle count and the main camera are retained. **Cancel**
 discards the preview; switching the selected mesh also discards unapplied edits.
 **Reset to imported placement** restores the original STL placement. Save/Open
-state includes applied transforms; the source STL file is never rewritten.
+state and Clear beads preserve applied transforms and scale; the source STL
+file is never rewritten.
 
 ### Editing startup defaults
 

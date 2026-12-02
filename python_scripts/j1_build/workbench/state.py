@@ -34,6 +34,8 @@ def save_state(session, destination, parameters, view):
         return key
     assets = dict(scan=asset(session.scan_path), fixed_goal=asset(session.fixed_field_path),
                   original_goal=asset(session.original_field_path))
+    if session.held_orientation is not None and session.held_orientation_metadata.get("field_sha256") == file_hash(session.field_path):
+        assets["orientation_field"] = asset(session.output / session.held_orientation_metadata["snapshot"])
     scene_meshes = []
     for i, record in enumerate(session.scene_meshes):
         key = f"scene_mesh_{i:04d}"
@@ -46,6 +48,9 @@ def save_state(session, destination, parameters, view):
         raise FileNotFoundError(f"Width field not found: {width_path}")
     history_inputs = {}
     for record in session.history:
+        orientation_snapshot = record.get("inputs", {}).get("orientation", {}).get("snapshot")
+        if orientation_snapshot:
+            history_inputs[orientation_snapshot] = asset(session.output / orientation_snapshot)
         field_snapshot = record.get("inputs", {}).get("field_snapshot")
         if field_snapshot:
             history_inputs[field_snapshot] = asset(session.output / field_snapshot)
@@ -168,6 +173,8 @@ def load_state(source, paths):
             s.last_targets = applied.end_points.copy()
         (s.output / "history.jsonl").write_text("".join(json.dumps(r) + "\n" for r in s.history), encoding="utf-8")
         s.revision = cycle
+        if "orientation_field" in assets:
+            s.restore_orientation_snapshot(s.output / assets["orientation_field"])
         if result is not None:
             s.result = result
             s.simulator = Simulator(result.domain, result.deposits)

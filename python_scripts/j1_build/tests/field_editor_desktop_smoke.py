@@ -71,6 +71,32 @@ def drive_editor():
             editor.goal_actor.user_matrix = matrix
             editor.widget_moved(matrix)
             np.testing.assert_allclose(editor.transforms[0].value(), 2.)
+            np.testing.assert_allclose(editor.affine.origin, editor.draft.world_vertices.mean(0))
+            editor.affine.released(matrix)
+            assert "Terrain" in editor.plotter.iren.style.GetClassName()
+            editor.scale_control.setValue(1.1)
+            position = QtCore.QPoint(*np.round(editor.affine.handle_position()).astype(int))
+            QTest.mousePress(editor.plotter.interactor, QtCore.Qt.LeftButton, QtCore.Qt.NoModifier, position)
+            QTest.mouseMove(editor.plotter.interactor, position + QtCore.QPoint(25, -10))
+            QTest.mouseRelease(editor.plotter.interactor, QtCore.Qt.LeftButton, QtCore.Qt.NoModifier, position + QtCore.QPoint(25, -10))
+            assert editor.scale_control.value() > 1.1
+            before = editor.scale_controls.values().copy()
+            center = np.array(editor.affine.origin)
+            pos = editor.affine.handle_position(0)
+            direction = pos - editor.affine.display_position(center)
+            direction /= np.linalg.norm(direction)
+            position = QtCore.QPoint(*np.round(pos).astype(int))
+            target = position + QtCore.QPoint(*np.round(direction * 35).astype(int))
+            QTest.mousePress(editor.plotter.interactor, QtCore.Qt.LeftButton, QtCore.Qt.NoModifier, position)
+            QTest.mouseMove(editor.plotter.interactor, target)
+            QTest.mouseRelease(editor.plotter.interactor, QtCore.Qt.LeftButton, QtCore.Qt.NoModifier, target)
+            assert editor.axis_scales[0].value() > before[0]
+            np.testing.assert_allclose(editor.scale_controls.values()[1:], before[1:], atol=.0001)
+            np.testing.assert_allclose(editor.affine.origin, center)
+            for box in editor.axis_scales:
+                box.setValue(1.)
+            np.testing.assert_allclose(editor.affine.origin, editor.draft.world_vertices.mean(0))
+            assert "Terrain" in editor.plotter.iren.style.GetClassName()
             editor.mode.setCurrentText("Select seeds")
             renderer = editor.plotter.renderer
             world = editor.draft.world_vertices

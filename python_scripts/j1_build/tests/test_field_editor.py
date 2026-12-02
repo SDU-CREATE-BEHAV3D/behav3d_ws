@@ -41,6 +41,41 @@ class FieldEditorTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
 
+    def test_uniform_scale_keeps_heat_and_round_trips_world_distances(self):
+        draft = FieldDraft(*grid())
+        draft.seeds = set(range(7))
+        heat = draft.calculate().copy()
+        distances = draft.distance.copy()
+        draft.transform = placement_matrix(draft.vertices, (3, 0, 1), (0, 0, 10), 1.3)
+        np.testing.assert_allclose(np.linalg.norm(draft.gradient(), axis=1), 1)
+        path = draft.save(self.root / "scaled.npz", *SCENE)
+        with np.load(path) as data:
+            np.testing.assert_allclose(data["heat_dist"], distances * 1.3)
+        loaded = FieldDraft.from_field(path)
+        np.testing.assert_allclose(loaded.world_vertices, draft.world_vertices)
+        np.testing.assert_allclose(loaded.distance, distances)
+        np.testing.assert_array_equal(loaded.heat, heat)
+
+    def test_nonuniform_scale_invalidates_heat_and_solves_the_changed_metric(self):
+        draft = FieldDraft(*grid())
+        draft.seeds = {0}
+        original = draft.calculate(1.).copy()
+        solver = draft._solver
+        draft.transform = placement_matrix(draft.vertices, (0, 0, -60), (0, 0, 10), [1.8, 1, .6])
+        self.assertIsNone(draft.heat)
+        self.assertFalse(draft.computed)
+        with self.assertRaisesRegex(ValueError, "Calculate"):
+            draft.save(self.root / "stale.npz", *SCENE)
+        heat = draft.calculate(1.)
+        self.assertIsNot(draft._solver, solver)
+        self.assertGreater(np.max(np.abs(heat - original)), .001)
+        np.testing.assert_allclose(np.linalg.norm(draft.gradient(), axis=1), 1)
+        destination = draft.save(self.root / "nonuniform.npz", *SCENE)
+        loaded = FieldDraft.from_field(destination)
+        np.testing.assert_allclose(loaded.world_vertices, draft.world_vertices)
+        np.testing.assert_allclose(loaded.distance, draft.distance)
+        np.testing.assert_array_equal(loaded.heat, heat)
+
     def test_seed_selection_field_transform_and_reopen_round_trip(self):
         draft = FieldDraft(*grid())
         draft.seeds = set(range(7))

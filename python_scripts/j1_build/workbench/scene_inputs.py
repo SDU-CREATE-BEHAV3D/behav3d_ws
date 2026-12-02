@@ -10,6 +10,7 @@ import numpy as np
 from field_scan_loop_simulator_dds_v2 import rotate_mesh_about_z_origin
 from lib_scalar.geometry import load_triangle_mesh_legacy
 from .state import file_hash
+from .placement import placement_transform
 
 
 def load_scene_mesh(path, scale, yaw=0.0, transform=None):
@@ -37,20 +38,11 @@ def load_scene_mesh(path, scale, yaw=0.0, transform=None):
     mesh.scale(scale, center=(0, 0, 0))
     rotate_mesh_about_z_origin(mesh, yaw)
     if transform is not None:
-        matrix = rigid_transform(transform)
+        matrix = placement_transform(transform)
         mesh.transform(matrix)
     return mesh
 
 
-def rigid_transform(values):
-    matrix = np.asarray(values, dtype=float)
-    if matrix.shape != (4, 4) or not np.isfinite(matrix).all():
-        raise ValueError("Placement must be a finite 4x4 matrix")
-    if not np.allclose(matrix[3], [0, 0, 0, 1]) or not np.allclose(
-            matrix[:3, :3].T @ matrix[:3, :3], np.eye(3), atol=1e-6) or not np.isclose(
-                np.linalg.det(matrix[:3, :3]), 1., atol=1e-6):
-        raise ValueError("Placement must contain only rotation and translation")
-    return matrix.copy()
 
 
 def build_scene_base(scan_path, scale, yaw, records, exclude=None):

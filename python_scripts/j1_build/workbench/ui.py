@@ -49,7 +49,15 @@ class Worker(QtCore.QObject):
                 preview = session.prepare(job["parameters"], include_phantom=job.get("phantom", True))
                 self.session = session
             elif action == "preview":
-                preview = self.session.prepare(job["parameters"], include_phantom=job.get("phantom", True))
+                preview = self.session.prepare(job["parameters"], include_phantom=job.get("phantom", True),
+                    refresh_orientation=job.get("refresh_orientation", False))
+            elif action == "clear_beads":
+                previous = self.session.output
+                session = self.session.without_beads(options=job["options"])
+                preview = session.prepare(job["parameters"], include_phantom=job.get("phantom", True))
+                self.session = session
+                output = session.output
+                extra = dict(previous_output=str(previous))
             elif action == "accept":
                 extra = self.session.accept(job["token"])
                 preview = None
@@ -313,7 +321,7 @@ class Workbench(QtWidgets.QMainWindow):
         self.scene_mesh_label = QtWidgets.QLabel("0 added scene meshes")
         form.addRow(self.scene_mesh_label)
         form = self._group(column, "Next batch · mm")
-        self._combo(form, "Mode", "mode", ["gradient_lift", "gradient_walk", "z_lift"], "gradient_lift")
+        self._combo(form, "Mode", "mode", ["gradient_lift", "gradient_walk", "z_lift", "contour_tangent_lift", "contour_heat_lift"], "gradient_lift")
         for label, name, val, low, high in [
             ("Source spacing", "source_spacing_mm", 3.0, 0.1, 50),
             ("Candidates", "count", 7, 1, 100),
@@ -322,6 +330,38 @@ class Workbench(QtWidgets.QMainWindow):
             self._number(form, label, name, val, low, high)
         self._combo(form, "DDS deposit", "deposit_mode", ["line", "dot"], "line")
         self._number(form, "Line fraction", "line_fraction", 0.22, 0, 1)
+        cone_form = self._group(column, "Orientation · all modes")
+        self._check(cone_form, "Clamp orientation to cone", "clamp_to_cone", False)
+        self._number(cone_form, "Cone angle (degrees)", "cone_deg", 45.0, 0, 90).setToolTip(
+            "Maximum tilt from world +Z. Shared by all modes. When orientation controls displacement, this limit is applied before the lift.")
+        self.orientation_group = QtWidgets.QGroupBox("Contour tangent orientation · experimental")
+        column.addWidget(self.orientation_group)
+        orientation_form = QtWidgets.QFormLayout(self.orientation_group)
+        note = QtWidgets.QLabel("Sequence field selects sources. Targets lift from the source along the averaged contour perpendicular, toward available space. The same direction orients the tool. Set window 0 for local directions. No collision search.")
+        note.setWordWrap(True)
+        orientation_form.addRow(note)
+        self._number(orientation_form, "Contour averaging window (mm)", "orientation_window_mm", 40., 0, 500).setToolTip(
+            "Total arc-length span centered on the source. Larger values reduce local bends; 0 uses the local contour perpendicular. Separate branches are never averaged together.")
+        self.controls["mode"].currentTextChanged.connect(lambda value: self.orientation_group.setEnabled(value == "contour_tangent_lift"))
+        self.orientation_group.setEnabled(self.controls["mode"].currentText() == "contour_tangent_lift")
+        self.heat_orientation_group = QtWidgets.QGroupBox("Occupied heat orientation · comparison")
+        column.addWidget(self.heat_orientation_group)
+        heat_form = QtWidgets.QFormLayout(self.heat_orientation_group)
+        note = QtWidgets.QLabel("Seeds are occupied goal vertices with finite phi <= 0. Hold the field until Update orientation field, or enable automatic updates for each cycle. Calculation settings apply on update; source displacement and the cone apply immediately.")
+        note.setWordWrap(True)
+        heat_form.addRow(note)
+        self._number(heat_form, "Heat time coefficient", "orientation_heat_t", 2000., .001, 1000000.)
+        self._number(heat_form, "Vector smoothing steps", "orientation_smoothing", 8, 0, 50)
+        self._check(heat_form, "Use field for source displacement", "orientation_field_displacement", True)
+        self._check(heat_form, "Auto-update every cycle", "orientation_auto_update", False)
+        self.update_orientation_button = QtWidgets.QPushButton("Update orientation field")
+        self.update_orientation_button.clicked.connect(self.update_orientation_field)
+        heat_form.addRow(self.update_orientation_button)
+        self.orientation_field_status = QtWidgets.QLabel("Field not calculated yet")
+        self.orientation_field_status.setWordWrap(True)
+        heat_form.addRow(self.orientation_field_status)
+        self.controls["mode"].currentTextChanged.connect(lambda value: self.heat_orientation_group.setEnabled(value == "contour_heat_lift"))
+        self.heat_orientation_group.setEnabled(self.controls["mode"].currentText() == "contour_heat_lift")
         form = self._group(column, "Width control")
         self._combo(form, "Width mode", "width_mode", ["fixed", "field"], "fixed")
         self.width_note = QtWidgets.QLabel()
@@ -350,16 +390,14 @@ class Workbench(QtWidgets.QMainWindow):
         self.fixed_width_group, self.field_width_group = fixed_box, field_box
         self.controls["width_mode"].currentTextChanged.connect(self.sync_width_controls)
         self.sync_width_controls()
-        form = self._group(column, "Walk and orientation")
+        form = self._group(column, "Walk and gradient rules")
         for label, name, val, low, high in [
             ("Travel (mm)", "walk_distance_mm", 12.0, 0, 100),
             ("Step (mm)", "walk_step_mm", 1.0, 0.1, 20),
             ("Maximum steps", "walk_max_steps", 32, 1, 500),
-            ("Segment start", "walk_start_fraction", 0.25, 0, 1),
-            ("Cone (degrees)", "cone_deg", 45.0, 0, 90)]:
+            ("Segment start", "walk_start_fraction", 0.25, 0, 1)]:
             self._number(form, label, name, val, low, high)
         self._combo(form, "Gradient direction", "tangent_sign", ["1", "-1"], "1")
-        self._check(form, "Clamp orientation to cone", "clamp_to_cone", False)
         self._check(form, "Normal continuity rule", "normal_continuity", True)
         form = self._group(column, "Layers · display only")
         for key, label, visible in [
@@ -367,6 +405,12 @@ class Workbench(QtWidgets.QMainWindow):
             ("environment", "Environment · scan + added meshes", True),
             ("deposits", "Bead surface", True), ("bead_edges", "Bead edges", False),
             ("domain", "DDS domain", False), ("contour", "Phi contour", True),
+            ("orientation_vectors", "Contour orientation · vectors", True),
+            ("orientation_samples", "Contour orientation · samples", True),
+            ("orientation_tangents", "Contour orientation · tangents", False),
+            ("orientation_field_vectors", "Orientation field · vectors", True),
+            ("orientation_field_seeds", "Orientation field · seeds", False),
+            ("orientation_heat", "Orientation field · heat", False),
             ("phantom", "DDS phantom", True),
             ("sources", "Source samples", True), ("candidates", "Candidates", True),
             ("paths", "Paths", False), ("last", "Last batch · targets", True),
@@ -496,6 +540,10 @@ class Workbench(QtWidgets.QMainWindow):
         self.new_button = QtWidgets.QPushButton("Create new session")
         self.new_button.clicked.connect(lambda: self.submit("new"))
         form.addRow(self.new_button)
+        self.clear_beads_button = QtWidgets.QPushButton("Clear beads")
+        self.clear_beads_button.setToolTip("Restart at cycle 0, keeping goal, scan, added mesh placements, settings and camera. Previous outputs are retained in their session folder.")
+        self.clear_beads_button.clicked.connect(lambda: self.submit("clear_beads"))
+        form.addRow(self.clear_beads_button)
         column.addStretch()
         scroll.setWidget(panel)
         dock.setWidget(scroll)
@@ -611,6 +659,8 @@ class Workbench(QtWidgets.QMainWindow):
             del blockers
         self.sync_width_controls()
         configure_navigation(self.plotter, self.camera_controls.currentText())
+        self.orientation_group.setEnabled(self.controls["mode"].currentText() == "contour_tangent_lift")
+        self.heat_orientation_group.setEnabled(self.controls["mode"].currentText() == "contour_heat_lift")
         self.loaded_targets = None
         self.loaded_target_label.setText("No target YAML loaded")
 
@@ -686,9 +736,9 @@ class Workbench(QtWidgets.QMainWindow):
     def submit(self, action, **details):
         if self.busy or self.review_cycle is not None:
             return
-        if action in {"new", "export", "save_state", "open_state", "add_scene_mesh", "move_scene_mesh", "use_field"}:
+        if action in {"new", "clear_beads", "export", "save_state", "open_state", "add_scene_mesh", "move_scene_mesh", "use_field"}:
             self.pause()
-        if action in {"open_state", "add_scene_mesh", "move_scene_mesh", "use_field"}:
+        if action in {"clear_beads", "open_state", "add_scene_mesh", "move_scene_mesh", "use_field"}:
             self.timer.stop()
         try:
             parameters = self.parameters()
@@ -707,6 +757,7 @@ class Workbench(QtWidgets.QMainWindow):
             self.busy = True
             self.set_buttons()
             self.status.setText({"new": "Loading session…", "preview": "Computing preview…",
+                "clear_beads": "Clearing beads and restarting with the current scene…",
                 "accept": "Adding batch and updating surface…", "export": "Exporting…",
                 "offset": "Computing diagnostic…", "phantom": "Computing DDS phantom…",
                 "load_target_yaml": "Loading target YAML for display…", "save_state": "Saving compressed simulation state…",
@@ -717,6 +768,13 @@ class Workbench(QtWidgets.QMainWindow):
             self.requested.emit(job)
         except Exception as exc:
             self.log.appendPlainText(str(exc))
+
+    def update_orientation_field(self):
+        if self.busy or self.review_cycle is not None or not self.initialized:
+            return
+        self.pause()
+        self.timer.stop()
+        self.submit("preview", refresh_orientation=True)
 
     def accept_preview(self):
         if self.accept_button.isEnabled():
@@ -744,10 +802,13 @@ class Workbench(QtWidgets.QMainWindow):
     def set_buttons(self):
         valid = self.preview is not None and self.preview_revision == self.settings_revision and self.preview.targets.count > 0
         self.preview_button.setEnabled(not self.busy and self.initialized)
+        self.update_orientation_button.setEnabled(not self.busy and self.initialized and not self.running
+            and self.review_cycle is None and self.controls["mode"].currentText() == "contour_heat_lift")
         self.accept_button.setEnabled(not self.busy and valid)
         self.run_button.setEnabled(self.initialized and not self.running and not self.busy)
         self.pause_button.setEnabled(self.running or self.busy)
         self.new_button.setEnabled(not self.busy)
+        self.clear_beads_button.setEnabled(not self.busy and self.initialized)
         self.export_button.setEnabled(not self.busy and self.initialized)
         self.load_target_button.setEnabled(not self.busy and self.initialized)
         self.add_scene_mesh_button.setEnabled(not self.busy and self.initialized)
@@ -763,6 +824,7 @@ class Workbench(QtWidgets.QMainWindow):
         self.parameter_panel.setEnabled(self.review_cycle is None)
         if self.review_cycle is not None:
             for button in (self.preview_button, self.accept_button, self.run_button, self.new_button,
+                           self.clear_beads_button,
                            self.export_button, self.load_target_button, self.add_scene_mesh_button,
                            self.move_scene_mesh_button, self.save_defaults_button, self.save_state_button,
                            self.open_state_button, self.field_editor_button, self.captures_button):
@@ -882,6 +944,13 @@ class Workbench(QtWidgets.QMainWindow):
             if reset_width:
                 self.log.appendPlainText("Width mode changed to Fixed; select a matching width field for the new goal before enabling Field mode.")
         self.scene_mesh_label.setText(f"{result.get('scene_mesh_count', 0)} added scene meshes")
+        if action == "clear_beads":
+            self.preview = None
+            self.preview_revision = -1
+            self.remaining = 0
+            self._clear_preview()
+            self.log.appendPlainText(f"Cleared beads · cycle 0 · session: {result['output']}")
+            self.log.appendPlainText(f"Previous outputs retained: {result['extra']['previous_output']}")
         if action in {"add_scene_mesh", "move_scene_mesh"}:
             self.settings_revision += 1
             self.preview = None
@@ -915,7 +984,7 @@ class Workbench(QtWidgets.QMainWindow):
             self.log.appendPlainText(f"Session: {result['output']}")
         elif scene_changed:
             self.log.appendPlainText(f"Goal input changed: {result['field_path']} · accepted deposits retained")
-        if action in {"new", "accept", "open_state"} or scene_changed:
+        if action in {"new", "clear_beads", "accept", "open_state"} or scene_changed:
             self._surface_scene(result)
         self._target_frames("target_history", result["target_history_points"], result["target_history_z_dirs"])
         if self.loaded_targets is not None:
@@ -949,12 +1018,27 @@ class Workbench(QtWidgets.QMainWindow):
         elif action == "phantom" and job["settings_revision"] == self.settings_revision:
             if self.preview is not None and self.preview.token == job["token"]:
                 self._draw_phantom(result["extra"])
-        if result["preview"] is not None and action in {"new", "preview", "open_state"}:
+        if result["preview"] is not None and action in {"new", "clear_beads", "preview", "open_state"}:
             if job["settings_revision"] == self.settings_revision:
                 self.preview = result["preview"]
                 self.preview_revision = self.settings_revision
                 self._preview_scene(self.preview)
                 p = self.preview
+                if p.orientation_field is not None:
+                    info = p.input_metadata["orientation"]
+                    current = p.parameters
+                    pending = (info["heat_time"], info["smoothing_iterations"]) != (
+                        current.orientation_heat_t, current.orientation_smoothing)
+                    if info.get("seed_source") != "occupied_vertices":
+                        field_status = "Previous contour seeds; press Update to use occupied vertices"
+                    elif info.get("lookahead_mm", 0) > 0:
+                        field_status = "Saved field includes look-ahead; press Update to remove it"
+                    elif pending:
+                        field_status = ("Settings pending; next cycle or press Update" if current.orientation_auto_update
+                                        else "Calculation settings changed; press Update to apply")
+                    else:
+                        field_status = "Auto-update every cycle" if current.orientation_auto_update else "Occupied vertex seeds · held until manual update"
+                    self.orientation_field_status.setText(f"Field updated at cycle {info['updated_at_cycle']} · {field_status}")
                 self.log.appendPlainText(f"Preview · {len(p.candidates.sampling_points)} sources → {p.targets.count} targets · "
                     f"{p.timings['preview_s']:.2f} s · contour {'cached' if p.geometry_cached else 'recomputed'}")
                 if not p.targets.count:
@@ -1034,6 +1118,10 @@ class Workbench(QtWidgets.QMainWindow):
                 name="deposits", reset_camera=False)
             self.layer_changed("deposits", self.layers["deposits"].isChecked())
             self.layer_changed("bead_edges", self.layers["bead_edges"].isChecked())
+        else:
+            self.plotter.remove_actor("deposits", render=False)
+            self.actors.pop("deposits", None)
+            self.meshes.pop("deposits", None)
         self._cloud("last", "last", result["last_targets"], "#73a8ce", 9)
 
     def _domain_scene(self, result):
@@ -1080,6 +1168,7 @@ class Workbench(QtWidgets.QMainWindow):
         self.layer_changed(layer, self.layers[layer].isChecked())
 
     def _preview_scene(self, preview):
+        self._orientation_scene(preview)
         self._draw_phantom(preview.phantom_surface)
         c = preview.contour
         self._lines("contour", "contour", c.contour_points, c.contour_lines, "#00b9cb")
@@ -1093,12 +1182,60 @@ class Workbench(QtWidgets.QMainWindow):
             QtCore.QTimer.singleShot(0, lambda: self.submit("offset"))
 
     def _clear_preview(self):
+        self._orientation_scene(None)
         self._draw_phantom(None)
         self._target_frames("target_preview", np.empty((0, 3)), np.empty((0, 3)))
         for name in ("sources", "candidates"):
             self._cloud(name, name, np.empty((0, 3)), "#ffffff", 1)
         for name in ("contour", "paths", "offset"):
             self._lines(name, name, np.empty((0, 3)), np.empty((0, 2), int), "#ffffff")
+
+    def _orientation_scene(self, preview):
+        self._heat_orientation_scene(preview)
+        for key in ("orientation_vectors", "orientation_samples", "orientation_tangents"):
+            self.plotter.remove_actor(key, render=False)
+            self.actors.pop(key, None)
+        directions = getattr(preview, "contour_orientation", None)
+        if directions is None:
+            return
+        points = directions.points
+        self._cloud("orientation_samples", "orientation_samples", points, "#efb52a", 5)
+        indices = np.flatnonzero(directions.valid)
+        indices = indices[::max(1, int(np.ceil(len(indices) / 80)))]
+        if len(indices):
+            display_offset = -np.asarray(self.plotter.renderer.camera.GetDirectionOfProjection()) * .0015
+            for key, vectors, color, size in (("orientation_vectors", directions.vectors, "#e86c35", .016),
+                                               ("orientation_tangents", directions.tangents, "#329b98", .01)):
+                self.actors[key] = self.plotter.add_arrows(points[indices] + display_offset, vectors[indices],
+                    mag=size, color=color, lighting=False, name=key, pickable=False, reset_camera=False)
+                self.actors[key].SetVisibility(self.layers[key].isChecked())
+
+    def _heat_orientation_scene(self, preview):
+        for key in ("orientation_field_vectors", "orientation_field_seeds", "orientation_heat"):
+            self.plotter.remove_actor(key, render=False)
+            self.actors.pop(key, None)
+        field = getattr(preview, "orientation_field", None)
+        if field is None:
+            return
+        points = preview.pose.field_vertices_world
+        self._cloud("orientation_field_seeds", "orientation_field_seeds", points[field.seeds], "#efb52a", 7)
+        indices = np.flatnonzero(field.active)
+        indices = indices[::max(1, int(np.ceil(len(indices) / 400)))]
+        if len(indices):
+            offset = -np.asarray(self.plotter.renderer.camera.GetDirectionOfProjection()) * .0015
+            self.actors["orientation_field_vectors"] = self.plotter.add_arrows(points[indices] + offset,
+                field.vectors[indices], mag=.016, color="#e86c35", lighting=False, pickable=False,
+                reset_camera=False, name="orientation_field_vectors")
+            self.actors["orientation_field_vectors"].SetVisibility(self.layers["orientation_field_vectors"].isChecked())
+        faces = self.latest["field_faces"]
+        visible = np.all(np.isfinite(field.heat[faces]), axis=1) & np.any(field.active[faces], axis=1)
+        if np.any(visible):
+            mesh = polydata(points, faces[visible])
+            mesh["orientation_heat"] = field.heat
+            self.actors["orientation_heat"] = self.plotter.add_mesh(mesh, scalars="orientation_heat",
+                cmap="viridis", clim=(0, 1), opacity=.8, lighting=False, show_scalar_bar=False,
+                pickable=False, reset_camera=False, name="orientation_heat")
+            self.actors["orientation_heat"].SetVisibility(self.layers["orientation_heat"].isChecked())
 
     def layer_changed(self, key, checked):
         if key in {"target_history", "target_preview", "target_imported"}:

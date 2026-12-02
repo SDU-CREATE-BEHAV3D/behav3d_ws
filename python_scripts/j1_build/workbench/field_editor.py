@@ -6,9 +6,10 @@ import numpy as np
 import pyvista as pv
 from pyvistaqt import QtInteractor
 from PySide6 import QtCore, QtWidgets
-from scipy.spatial.transform import Rotation
 
 from .field_draft import FieldDraft, placement_matrix
+from .placement import placement_components
+from .placement_gizmo import PlacementGizmo, ScaleControls
 from .navigation import capture_camera, restore_camera, configure_navigation
 from .appearance import configure_studio_lighting
 
@@ -79,7 +80,7 @@ class FieldEditor(QtWidgets.QDialog):
         self.mode.addItems(["Inspect", "Move mesh", "Select seeds", "Paint seeds"])
         self.mode.currentTextChanged.connect(self.interaction_changed)
         form.addRow("Interaction", self.mode)
-        note = QtWidgets.QLabel("Move mesh: drag the XYZ handles/rings.\nSelect seeds: left-click a vertex.\nPaint seeds: left adds, right removes.\nDrag to paint continuously.\nUse Inspect to orbit with right-drag.")
+        note = QtWidgets.QLabel("Move mesh: drag XYZ handles/rings; the magenta cube scales uniformly; colored cubes scale X/Y/Z.\nRight-drag orbits in Inspect and Move mesh.\nSelect seeds: left-click a vertex.\nPaint seeds: left adds, right removes.\nDrag to paint continuously.")
         note.setWordWrap(True)
         form.addRow(note)
         self.transforms = []
@@ -92,6 +93,9 @@ class FieldEditor(QtWidgets.QDialog):
             box.valueChanged.connect(self.position_changed)
             self.transforms.append(box)
             form.addRow(label, box)
+        self.scale_controls = ScaleControls(form, self.position_changed)
+        self.scale_control = self.scale_controls.uniform
+        self.axis_scales = self.scale_controls.axes
         reset = QtWidgets.QPushButton("Reset placement")
         reset.clicked.connect(self.reset_placement)
         form.addRow(reset)
@@ -177,13 +181,12 @@ class FieldEditor(QtWidgets.QDialog):
 
     def sync_transform_controls(self):
         matrix = self.draft.transform
-        rotation = Rotation.from_matrix(matrix[:3, :3]).as_euler("xyz", degrees=True)
-        center = self.draft.vertices.mean(axis=0)
-        translation = (matrix[:3, 3] - center + matrix[:3, :3] @ center) * 1000
+        translation, rotation, scale = placement_components(self.draft.vertices, matrix)
         for box, value in zip(self.transforms, [*translation, *rotation]):
             blocked = box.blockSignals(True)
             box.setValue(float(value))
             box.blockSignals(blocked)
+        self.scale_controls.set_values(scale)
 
     def stop_interaction(self):
         if self.brush is not None:
@@ -201,8 +204,7 @@ class FieldEditor(QtWidgets.QDialog):
         if self.busy:
             return
         if self.mode.currentText() == "Move mesh":
-            self.affine = self.plotter.add_affine_transform_widget(self.goal_actor,
-                origin=tuple(self.draft.world_vertices.mean(axis=0)), release_callback=self.widget_moved)
+            self.affine = PlacementGizmo(self.plotter, self.goal_actor, self.draft.vertices, self.widget_moved)
         elif self.mode.currentText() == "Select seeds":
             self.plotter.enable_point_picking(self.pick_seed, picker="point", left_clicking=True,
                 use_picker=True, show_message=False, show_point=False, tolerance=.015)
@@ -290,19 +292,31 @@ class FieldEditor(QtWidgets.QDialog):
 
     def position_changed(self, *_):
         values = [box.value() for box in self.transforms]
-        self.draft.transform = placement_matrix(self.draft.vertices, values[:3], values[3:])
+        self.draft.transform = placement_matrix(self.draft.vertices, values[:3], values[3:], self.scale_controls.values())
         self.goal_actor.user_matrix = self.draft.transform
         self.contour = None
         self.refresh_overlays()
         self.interaction_changed()
+        self.sync_scaled_field()
         self.status.setText("Placement changed. Calculate preview to refresh the phi contour.")
 
     def widget_moved(self, matrix):
         self.draft.transform = np.array(matrix, copy=True)
+        self.goal_actor.user_matrix = self.draft.transform
         self.sync_transform_controls()
+        if self.affine is not None:
+            self.affine.sync(self.draft.transform)
         self.contour = None
         self.refresh_overlays()
+        self.sync_scaled_field()
         self.status.setText("Placement changed. Calculate preview to refresh the phi contour.")
+
+    def sync_scaled_field(self):
+        if self.draft.heat is None:
+            self.preview_ready = False
+            self.save_button.setEnabled(False)
+            self.goal_actor.mapper.scalar_visibility = False
+            self.goal_actor.prop.color = "#b1cfe3"
 
     def reset_placement(self):
         self.draft.transform = np.eye(4)

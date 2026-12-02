@@ -20,6 +20,12 @@ def write_json(path, payload):
 def options_from_dict(cls, values):
     if not isinstance(values, dict):
         raise ValueError("Settings must be a JSON object")
+    values = dict(values)
+    if cls is DisplayOptions and "layers" in values:
+        layers = dict(values["layers"])
+        if "orientation_seeds" in layers:
+            layers.setdefault("orientation_field_seeds", layers.pop("orientation_seeds"))
+        values["layers"] = layers
     allowed = {item.name for item in fields(cls)}
     values = {key: value for key, value in values.items() if key in allowed}
     builtins = asdict(cls())

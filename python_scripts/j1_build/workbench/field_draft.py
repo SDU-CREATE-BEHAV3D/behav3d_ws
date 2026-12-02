@@ -8,7 +8,6 @@ import open3d as o3d
 import potpourri3d as pp3d
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
-from scipy.spatial.transform import Rotation
 
 from field_scan_loop_simulator_dds_v2 import subdivide_field_mesh_loop
 from lib_scalar.compute_heat_field import normalize_scalar_field
@@ -17,13 +16,7 @@ from lib_scalar.extract_phi_contour import extract_phi_contour
 from lib_scalar.geometry import compute_vertex_scalar_gradient
 
 
-def placement_matrix(vertices, translation_mm=(0, 0, 0), rotation_deg=(0, 0, 0)):
-    """Rotate around the mesh centroid and translate in world coordinates."""
-    matrix = np.eye(4)
-    matrix[:3, :3] = Rotation.from_euler("xyz", rotation_deg, degrees=True).as_matrix()
-    center = np.asarray(vertices).mean(axis=0)
-    matrix[:3, 3] = center - matrix[:3, :3] @ center + np.asarray(translation_mm) * .001
-    return matrix
+from .placement import placement_matrix, placement_transform
 
 
 class FieldDraft:
@@ -34,7 +27,7 @@ class FieldDraft:
         self.units_scale = float(units_scale)
         self.vertices, self.faces = self.source_vertices.copy(), self.source_faces.copy()
         self.subdivision = 0
-        self.transform = np.eye(4)
+        self._transform = np.eye(4)
         self.seeds = set()
         self.t_coef = 2000.
         self.invert = False
@@ -84,11 +77,11 @@ class FieldDraft:
                 draft = cls(data["editor_source_vertices"], data["editor_source_faces"],
                             str(data["editor_source"].item()), float(data["editor_units_scale"].item()))
                 draft.set_subdivision(int(data["editor_subdivision"].item()))
-                draft.transform = data["editor_transform"].copy()
+                draft.transform = placement_transform(data["editor_transform"])
                 draft.seeds = set(data["seed_indices"].astype(int).tolist())
                 draft.t_coef = float(data["t_coef"].item())
                 draft.invert = bool(data["editor_invert"].item())
-                draft.distance = data["heat_dist"].copy()
+                draft.distance = data["heat_dist"].copy() / np.cbrt(np.linalg.det(draft.transform[:3, :3]))
                 draft.computed = True
             else:
                 vertices = data["field_vertices_scaled"] + data["offset_xyz"].reshape(1, 3)
@@ -106,6 +99,26 @@ class FieldDraft:
         if draft.heat.shape != (len(draft.vertices),) or not np.isfinite(draft.heat).all():
             raise ValueError("Saved heat does not match the editor mesh")
         return draft
+
+    @property
+    def transform(self):
+        return self._transform
+
+    @transform.setter
+    def transform(self, values):
+        matrix = placement_transform(values)
+        before = np.linalg.norm(self._transform[:3, :3], axis=0)
+        after = np.linalg.norm(matrix[:3, :3], axis=0)
+        changed = not np.allclose(before / np.prod(before) ** (1 / 3), after / np.prod(after) ** (1 / 3), rtol=1e-10, atol=1e-12)
+        self._transform = matrix
+        if changed:
+            self.invalidate()
+            self._solver = self._solver_t = None
+
+    @property
+    def metric_vertices(self):
+        scales = np.linalg.norm(self.transform[:3, :3], axis=0)
+        return self.vertices * (scales / np.prod(scales) ** (1 / 3))
 
     @property
     def world_vertices(self):
@@ -132,7 +145,7 @@ class FieldDraft:
         if not 0 <= index < len(self.vertices):
             raise ValueError("Seed index is outside the mesh")
         ids = np.array([index]) if radius_mm <= 0 else np.flatnonzero(
-            np.linalg.norm(self.vertices - self.vertices[index], axis=1) <= radius_mm * .001)
+            np.linalg.norm(self.world_vertices - self.world_vertices[index], axis=1) <= radius_mm * .001)
         if operation == "Add":
             self.seeds.update(ids.tolist())
         elif operation == "Remove":
@@ -154,7 +167,7 @@ class FieldDraft:
         if missing:
             raise ValueError(f"Select seeds in all connected components ({missing} still unseeded)")
         if self._solver is None or self._solver_t != t_coef:
-            self._solver = pp3d.MeshHeatMethodDistanceSolver(self.vertices, self.faces, t_coef=t_coef, use_robust=True)
+            self._solver = pp3d.MeshHeatMethodDistanceSolver(self.metric_vertices, self.faces, t_coef=t_coef, use_robust=True)
             self._solver_t = t_coef
         distance = self._solver.compute_distance_multisource(seeds.tolist())
         if not np.isfinite(distance).all():
@@ -170,10 +183,10 @@ class FieldDraft:
     def gradient(self):
         if self.heat is None:
             return np.empty((0, 3))
-        vectors = compute_vertex_scalar_gradient(self.vertices, self.faces, self.heat)
+        vectors = compute_vertex_scalar_gradient(self.world_vertices, self.faces, self.heat)
         length = np.linalg.norm(vectors, axis=1)
         vectors /= np.maximum(length[:, None], 1e-12)
-        return vectors @ self.transform[:3, :3].T
+        return vectors
 
     def evaluate(self, scan_vertices, scan_faces, clearance_mm=0.):
         mesh = o3d.geometry.TriangleMesh(o3d.utility.Vector3dVector(scan_vertices),
@@ -199,7 +212,7 @@ class FieldDraft:
             np.savez_compressed(pending, field_vertices=world * 1000, field_vertices_scaled=world,
                 field_vertices_world=world, field_faces=self.faces, field_scale=np.array([.001]),
                 offset_xyz=np.zeros(3), heat_norm=self.heat,
-                heat_dist=self.distance if self.distance is not None else np.full(len(world), np.nan),
+                heat_dist=self.distance * np.cbrt(np.linalg.det(self.transform[:3, :3])) if self.distance is not None else np.full(len(world), np.nan),
                 phi=pose.phi, viable=pose.viable.astype(np.uint8),
                 seed_indices=np.array(sorted(self.seeds), dtype=np.int64), t_coef=np.array([self.t_coef]),
                 clearance=np.array([clearance_mm * .001]), editor_version=np.array([1]),

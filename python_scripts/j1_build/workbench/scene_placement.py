@@ -1,12 +1,13 @@
-"""Preview and apply rigid placement of a session-owned scene mesh."""
+"""Preview placement and uniform scale of a session-owned scene mesh."""
 from pathlib import Path
 
 import numpy as np
 from PySide6 import QtCore, QtWidgets
 from pyvistaqt import QtInteractor
-from scipy.spatial.transform import Rotation
 
 from .field_draft import placement_matrix
+from .placement import placement_components
+from .placement_gizmo import PlacementGizmo, ScaleControls
 from .field_editor import mesh_data
 from .scene_inputs import build_scene_base, load_scene_mesh
 from .navigation import capture_camera, restore_camera, configure_navigation
@@ -32,7 +33,7 @@ class ScenePlacement(QtWidgets.QDialog):
         for i, record in enumerate(self.records):
             self.selection.addItem(f"{i + 1}. {Path(record['source_path']).name}")
         form.addRow("Added mesh", self.selection)
-        note = QtWidgets.QLabel("Drag the XYZ handles/rings or edit the values.\nApply updates raycasting and retains accepted beads.\nSwitching meshes discards unapplied edits.")
+        note = QtWidgets.QLabel("Drag XYZ handles/rings; drag the magenta cube for uniform scale or colored cubes for X/Y/Z.\nRight-drag orbits; Shift+right pans; Ctrl+right zooms.\nApply updates raycasting and retains accepted beads.\nSwitching meshes discards unapplied edits.")
         note.setWordWrap(True)
         form.addRow(note)
         self.controls = []
@@ -44,6 +45,9 @@ class ScenePlacement(QtWidgets.QDialog):
             box.valueChanged.connect(self.values_changed)
             self.controls.append(box)
             form.addRow(name, box)
+        self.scale_controls = ScaleControls(form, self.values_changed)
+        self.scale_control = self.scale_controls.uniform
+        self.axis_scales = self.scale_controls.axes
         reset = QtWidgets.QPushButton("Reset to imported placement")
         reset.clicked.connect(self.reset)
         form.addRow(reset)
@@ -109,31 +113,31 @@ class ScenePlacement(QtWidgets.QDialog):
         self.plotter.render()
 
     def sync_controls(self):
-        center = self.vertices.mean(0)
-        translation = (self.matrix[:3, 3] - center + self.matrix[:3, :3] @ center) * 1000
-        angles = Rotation.from_matrix(self.matrix[:3, :3]).as_euler("xyz", degrees=True)
+        translation, angles, scale = placement_components(self.vertices, self.matrix)
         for control, value in zip(self.controls, [*translation, *angles]):
             blocked = control.blockSignals(True)
             control.setValue(float(value))
             control.blockSignals(blocked)
+        self.scale_controls.set_values(scale)
 
     def install_widget(self):
         if self.affine is not None:
             self.affine.remove()
-        center = self.vertices.mean(0) @ self.matrix[:3, :3].T + self.matrix[:3, 3]
-        self.affine = self.plotter.add_affine_transform_widget(self.actor,
-            origin=tuple(center), release_callback=self.widget_moved)
+        self.affine = PlacementGizmo(self.plotter, self.actor, self.vertices, self.widget_moved)
 
     def values_changed(self, *_):
         values = [control.value() for control in self.controls]
-        self.matrix = placement_matrix(self.vertices, values[:3], values[3:])
+        self.matrix = placement_matrix(self.vertices, values[:3], values[3:], self.scale_controls.values())
         self.actor.user_matrix = self.matrix
         self.install_widget()
         self.plotter.render()
 
     def widget_moved(self, matrix):
         self.matrix = np.array(matrix, copy=True)
+        self.actor.user_matrix = self.matrix
         self.sync_controls()
+        if self.affine is not None:
+            self.affine.sync(self.matrix)
 
     def reset(self):
         self.matrix = np.eye(4)

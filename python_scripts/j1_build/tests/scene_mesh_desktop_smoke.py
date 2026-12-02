@@ -20,6 +20,7 @@ from workbench.preferences import write_json, camera_settings
 from workbench.ui import Workbench
 from workbench.scene_placement import ScenePlacement
 from PySide6 import QtCore, QtWidgets
+from PySide6.QtTest import QTest
 
 output = APP / "workbench/outputs" / ("scene-mesh-ui-" + uuid.uuid4().hex[:8])
 output.mkdir(parents=True)
@@ -44,6 +45,7 @@ w.show()
 phase = 0
 move_stage = 0
 saved_camera = old_token = None
+before_clear = None
 
 
 def fail(result):
@@ -70,6 +72,33 @@ def drive_move():
             dialog.actor.user_matrix = matrix
             dialog.widget_moved(matrix)
             assert abs(dialog.controls[0].value() - 1) < 1e-6
+            np.testing.assert_allclose(dialog.affine.origin, dialog.vertices.mean(0) @ matrix[:3, :3].T + matrix[:3, 3])
+            dialog.affine.released(matrix)
+            assert "Terrain" in dialog.plotter.iren.style.GetClassName()
+            dialog.scale_control.setValue(1.1)
+            center = np.array(dialog.affine.origin)
+            position = QtCore.QPoint(*np.round(dialog.affine.handle_position()).astype(int))
+            QTest.mousePress(dialog.plotter.interactor, QtCore.Qt.LeftButton, QtCore.Qt.NoModifier, position)
+            QTest.mouseMove(dialog.plotter.interactor, position + QtCore.QPoint(25, -10))
+            QTest.mouseRelease(dialog.plotter.interactor, QtCore.Qt.LeftButton, QtCore.Qt.NoModifier, position + QtCore.QPoint(25, -10))
+            assert dialog.scale_control.value() > 1.1
+            np.testing.assert_allclose(dialog.affine.origin, center)
+            before = dialog.scale_controls.values().copy()
+            center = np.array(dialog.affine.origin)
+            pos = dialog.affine.handle_position(0)
+            direction = pos - dialog.affine.display_position(center)
+            direction /= np.linalg.norm(direction)
+            position = QtCore.QPoint(*np.round(pos).astype(int))
+            target = position + QtCore.QPoint(*np.round(direction * 35).astype(int))
+            QTest.mousePress(dialog.plotter.interactor, QtCore.Qt.LeftButton, QtCore.Qt.NoModifier, position)
+            QTest.mouseMove(dialog.plotter.interactor, target)
+            QTest.mouseRelease(dialog.plotter.interactor, QtCore.Qt.LeftButton, QtCore.Qt.NoModifier, target)
+            assert dialog.axis_scales[0].value() > before[0]
+            np.testing.assert_allclose(dialog.scale_controls.values()[1:], before[1:], atol=.0001)
+            np.testing.assert_allclose(dialog.affine.origin, center)
+            for box in dialog.axis_scales:
+                box.setValue(1.)
+            assert "Terrain" in dialog.plotter.iren.style.GetClassName()
             dialog.plotter.render_window.MakeCurrent()
             dialog.plotter.screenshot(str(output / "scene_move.png"))
             move_stage = 1
@@ -84,7 +113,7 @@ def drive_move():
 
 
 def poll():
-    global phase, saved_camera, old_token
+    global phase, saved_camera, old_token, before_clear
     if w.busy or not w.initialized or w.preview_revision != w.settings_revision:
         return
     try:
@@ -153,7 +182,33 @@ def poll():
             assert w.worker.session.revision == 2
             assert w.meshes["deposits"].n_cells == len(w.latest["surface"].faces)
             assert camera_settings(w.plotter) == saved_camera
-            print(json.dumps(dict(passed=True, cycles=2, added_meshes=1, move_and_cancel=True, visual_timeline=True, camera_preserved=True,
+            before_clear = (w.parameters(), w.worker.session.output)
+            w.clear_beads_button.click()
+            phase = 6
+        elif phase == 6:
+            assert w.latest["cycle"] == 0
+            assert w.latest["history"] == []
+            assert w.latest["surface"].is_empty
+            assert "deposits" not in w.actors and "deposits" not in w.meshes
+            assert "bead_edges" not in w.actors
+            assert w.latest["scene_mesh_count"] == 1
+            assert w.worker.session.result is None
+            assert w.worker.session.output != before_clear[1]
+            assert (before_clear[1] / "step_0002/segments.yaml").is_file()
+            assert w.parameters() == before_clear[0]
+            assert camera_settings(w.plotter) == saved_camera
+            assert w.timeline_slider.maximum() == 1
+            assert abs(w.actors["environment"].GetBounds()[5] + .12) < 1e-6
+            assert w.latest["target_history_points"].shape == (0, 3)
+            w.plotter.render_window.MakeCurrent()
+            w.plotter.screenshot(str(output / "cleared_beads.png"))
+            w.accept_preview()
+            phase = 7
+        elif phase == 7 and w.latest["cycle"] == 1:
+            assert w.worker.session.result is not None
+            assert w.latest["scene_mesh_count"] == 1
+            assert camera_settings(w.plotter) == saved_camera
+            print(json.dumps(dict(passed=True, cycles=2, clear_beads=True, resumed_cycle=1, added_meshes=1, move_and_cancel=True, visual_timeline=True, camera_preserved=True,
                                   screenshot=str(output / "scene_added.png"))), flush=True)
             timer.stop()
             move_timer.stop()

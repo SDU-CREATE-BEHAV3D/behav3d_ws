@@ -1,5 +1,5 @@
 """Persistent loop state. The scalar/candidate/rule implementations are imported unchanged."""
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from pathlib import Path
 import json
@@ -22,7 +22,7 @@ from lib_scalar.compute_phi_mask import evaluate_fixed_pose, make_scan_scene
 from lib_scalar.extract_phi_contour import extract_phi_contour
 from lib_scalar.geometry import load_triangle_mesh_legacy
 from lib_scalar.loop_simulation import ContourStage, compute_offset_contour_stage, generate_step_candidates
-from lib_scalar.print_targets import build_candidate_segment_targets, write_line_targets_yaml
+from lib_scalar.print_targets import OrientedLineTargets, build_candidate_segment_targets, write_line_targets_yaml
 from lib_scalar.target_rules import apply_secondary_target_rules
 from .config import Parameters, SimulationOptions
 from .telemetry import event
@@ -30,7 +30,8 @@ from .width_field import WidthField, original_field_path
 from .target_history import TargetHistory
 from .state import file_hash
 from .preferences import write_json
-from .scene_inputs import snapshot_scene_mesh, build_scene_base, rigid_transform
+from .scene_inputs import snapshot_scene_mesh, build_scene_base
+from .placement import placement_transform
 
 
 @dataclass(frozen=True)
@@ -49,17 +50,24 @@ class Preview:
     phantom_surface: object = None
     bead_widths_m: object = None
     input_metadata: object = None
+    contour_orientation: object = None
+    orientation_field: object = None
 
 
 class Session:
     def __init__(self, data_root: Path, output_root: Path, options=SimulationOptions(),
                  field_path=None, scan_path=None, scan_scale=0.001, scan_yaw=180.0, original_path=None):
         options.validate()
+        self.data_root = Path(data_root)
         self.options = options
         self.field_path = Path(field_path or data_root / "mesh/fields/field_state_init_subdiv1.npz")
         self.fixed_field_path = self.field_path
         self.original_field_path = Path(original_path) if original_path else original_field_path(self.fixed_field_path)
         self.width_cache = {}
+        self.orientation_solver = self.orientation_solver_key = None
+        self.heat_orientation_solver = self.heat_orientation_key = None
+        self.held_orientation = None
+        self.held_orientation_metadata = {}
         self.scan_path = Path(scan_path or data_root / "mesh/ScanMesh.stl")
         self.scan_scale, self.scan_yaw = scan_scale, scan_yaw
         self.field = load_field_state_npz(self.field_path)
@@ -85,6 +93,33 @@ class Session:
             "scan": str(self.scan_path), "scan_sha256": file_hash(self.scan_path),
             "scan_scale": scan_scale, "scan_yaw": scan_yaw, "simulation": asdict(options),
         }, indent=2), encoding="utf-8")
+
+    def without_beads(self, options=None):
+        """Start a clean run with current inputs/placements and retain old outputs."""
+        restarted = Session(data_root=self.data_root, output_root=self.output.parent,
+            options=options or self.options, field_path=self.fixed_field_path,
+            original_path=self.original_field_path, scan_path=self.scan_path,
+            scan_scale=self.scan_scale, scan_yaw=self.scan_yaw)
+        restarted.field_path, restarted.field = self.field_path, self.field
+        for record in self.scene_meshes:
+            _, copied = snapshot_scene_mesh(record["path"], restarted.output, record["scale"], record["yaw"], 0)
+            copied["source_path"] = record["source_path"]
+            if "transform" in record:
+                copied["transform"] = placement_transform(record["transform"]).tolist()
+            if "moved_after_cycle" in record:
+                copied["moved_after_cycle"] = 0
+            restarted.scene_meshes.append(copied)
+        restarted.base = self.base
+        restarted.current_scan = restarted.base
+        if restarted.scene_meshes:
+            write_json(restarted.output / "scene_meshes.json", restarted.scene_mesh_manifest())
+        if self.held_orientation is not None and self.held_orientation_metadata.get("field_sha256") == file_hash(self.field_path):
+            restarted.restore_orientation_snapshot(self.output / self.held_orientation_metadata["snapshot"])
+        metadata_path = restarted.output / "session.json"
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        metadata.update(restarted_from=str(self.output), restart_reason="clear_beads")
+        write_json(metadata_path, metadata)
+        return restarted
 
     def scene_mesh_manifest(self):
         return [dict(record, path=Path(record["path"]).relative_to(self.output.resolve()).as_posix())
@@ -141,7 +176,7 @@ class Session:
         """Rebuild static geometry at a new pose, preserving all accepted DDS."""
         if not isinstance(index, int) or not 0 <= index < len(self.scene_meshes):
             raise ValueError("Select an added scene mesh")
-        matrix = rigid_transform(transform)
+        matrix = placement_transform(transform)
         records = [dict(record) for record in self.scene_meshes]
         records[index].update(transform=matrix.tolist(), moved_after_cycle=self.revision)
         base = build_scene_base(self.scan_path, self.scan_scale, self.scan_yaw, records)
@@ -187,7 +222,35 @@ class Session:
             self.diagnostic_cache.clear()
         return width, metadata
 
-    def prepare(self, parameters: Parameters, include_phantom=False) -> Preview:
+    def restore_orientation_snapshot(self, path):
+        """Restore the frozen field without solving it against the current scene."""
+        from .heat_orientation import OrientationField, HeatOrientation
+        with np.load(path, allow_pickle=False) as stored:
+            metadata = json.loads(str(stored["metadata"].item()))
+            field = OrientationField(*(stored[key].copy() for key in ("heat", "raw", "vectors", "seeds", "active")))
+        n = len(self.field.field_vertices_scaled)
+        if metadata["field_sha256"] != file_hash(self.field_path):
+            raise ValueError("Saved orientation field does not match the goal")
+        version = metadata["field_version"]
+        if not isinstance(version, str) or len(version) != 32 or any(c not in "0123456789abcdef" for c in version):
+            raise ValueError("Invalid saved orientation field version")
+        if (field.heat.shape != (n,) or field.raw.shape != (n, 3) or field.vectors.shape != (n, 3)
+                or field.active.shape != (n,) or field.active.dtype != bool or field.seeds.ndim != 1
+                or not np.issubdtype(field.seeds.dtype, np.integer)
+                or (len(field.seeds) and (field.seeds.min() < 0 or field.seeds.max() >= n))
+                or not np.isfinite(field.vectors).all() or not np.isfinite(field.raw).all()):
+            raise ValueError("Invalid saved orientation field arrays")
+        destination = self.output / "inputs" / ("orientation-" + metadata["field_version"] + ".npz")
+        destination.parent.mkdir(exist_ok=True)
+        if Path(path).resolve() != destination.resolve():
+            shutil.copyfile(path, destination)
+        metadata["snapshot"] = destination.relative_to(self.output).as_posix()
+        self.held_orientation, self.held_orientation_metadata = field, metadata
+        self.heat_orientation_key = (str(self.field_path), metadata["field_sha256"], metadata["heat_time"])
+        self.heat_orientation_solver = HeatOrientation(self.field.field_vertices_scaled + np.asarray(self.field.offset_xyz),
+            self.field.field_faces, metadata["heat_time"])
+
+    def prepare(self, parameters: Parameters, include_phantom=False, refresh_orientation=False) -> Preview:
         parameters.validate()
         field_widths, input_metadata = self._width_inputs(parameters)
         start = perf_counter()
@@ -209,9 +272,10 @@ class Session:
               seconds=geometry_seconds, cached=cached)
         candidate_start = perf_counter()
         event(self.output, "candidates", "started", cycle=self.revision)
+        candidate_mode = "gradient_lift" if parameters.mode in {"contour_tangent_lift", "contour_heat_lift"} else parameters.mode
         c = generate_step_candidates(
             contour, self.field.field_faces, pose.field_vertices_world, self.field.heat_norm, pose.phi,
-            mode=parameters.mode, beads_per_step=parameters.count,
+            mode=candidate_mode, beads_per_step=parameters.count,
             bead_separation_mm=parameters.separation_mm, bead_height_mm=parameters.height_mm,
             walk_distance_mm=parameters.walk_distance_mm, walk_step_mm=parameters.walk_step_mm,
             walk_max_steps=parameters.walk_max_steps, walk_tangent_sign=parameters.tangent_sign,
@@ -221,13 +285,67 @@ class Session:
         )
         targets = build_candidate_segment_targets(
             candidate_points=c.points, segment_start_points=c.segment_start_points,
-            candidate_mode=parameters.mode, field_vertices_world=pose.field_vertices_world,
+            candidate_mode=candidate_mode, field_vertices_world=pose.field_vertices_world,
             field_faces=self.field.field_faces, field_scalar=self.field.heat_norm,
             tangent_sign=parameters.tangent_sign, clamp_to_cone=parameters.clamp_to_cone,
             cone_max_tilt_deg=parameters.cone_deg,
         )
+        contour_orientation = None
+        orientation_field = None
+        orientation_seconds = 0.
+        if parameters.mode == "contour_tangent_lift":
+            from .contour_orientation import ContourOrientation
+            orientation_start = perf_counter()
+            solver_key = (str(self.field_path), input_metadata["field_sha256"])
+            if self.orientation_solver_key != solver_key:
+                self.orientation_solver = ContourOrientation(pose.field_vertices_world, self.field.field_faces)
+                self.orientation_solver_key = solver_key
+            contour_orientation = self.orientation_solver.solve(contour.contour_points, contour.contour_lines,
+                pose.phi, parameters.source_spacing_mm, parameters.orientation_window_mm)
+            targets = self.orientation_solver.lift(targets, contour_orientation, c.source_points,
+                parameters.height_mm * .001, parameters.clamp_to_cone, parameters.cone_deg)
+            c = replace(c, points=targets.end_points.copy(), segment_start_points=targets.start_points.copy())
+            orientation_seconds = perf_counter() - orientation_start
+            input_metadata["orientation"] = dict(source="Current phi contour; outward co-normal arc-length average",
+                sample_count=len(contour_orientation.points), branch_count=len(contour_orientation.curves),
+                averaging_window_mm=parameters.orientation_window_mm, application="source_displacement_before_rules")
+        if parameters.mode == "contour_heat_lift":
+            from .heat_orientation import HeatOrientation
+            orientation_start = perf_counter()
+            if (refresh_orientation or self.held_orientation is None
+                    or (parameters.orientation_auto_update
+                        and self.held_orientation_metadata.get("updated_at_cycle") != self.revision)
+                    or self.held_orientation_metadata.get("field_sha256") != input_metadata["field_sha256"]):
+                key = (str(self.field_path), input_metadata["field_sha256"], parameters.orientation_heat_t)
+                if self.heat_orientation_key != key:
+                    self.heat_orientation_solver = HeatOrientation(pose.field_vertices_world, self.field.field_faces, parameters.orientation_heat_t)
+                    self.heat_orientation_key = key
+                computed = self.heat_orientation_solver.solve(pose.phi,
+                    parameters.orientation_smoothing)
+                version = uuid.uuid4().hex
+                snapshot = self.output / "inputs" / f"orientation-{version}.npz"
+                metadata = dict(source="Occupied goal vertices (finite phi <= 0)", seed_source="occupied_vertices", field_version=version,
+                    field_sha256=input_metadata["field_sha256"], updated_at_cycle=self.revision,
+                    seed_count=len(computed.seeds), heat_time=parameters.orientation_heat_t,
+                    smoothing_iterations=parameters.orientation_smoothing, smoothing_strength=.5,
+                    snapshot=snapshot.relative_to(self.output).as_posix())
+                np.savez_compressed(snapshot, heat=computed.heat, raw=computed.raw, vectors=computed.vectors,
+                    seeds=computed.seeds, active=computed.active, metadata=np.array(json.dumps(metadata)))
+                self.held_orientation, self.held_orientation_metadata = computed, metadata
+            orientation_field = self.held_orientation
+            if parameters.orientation_field_displacement:
+                base = OrientedLineTargets(c.source_points.copy(), c.source_points.copy(),
+                    targets.start_z_dirs.copy(), targets.start_z_dirs.copy())
+                base = self.heat_orientation_solver.orient(base, orientation_field, parameters.clamp_to_cone, parameters.cone_deg)
+                targets = OrientedLineTargets(c.source_points.copy(),
+                    c.source_points + parameters.height_mm * .001 * base.end_z_dirs,
+                    base.end_z_dirs.copy(), base.end_z_dirs.copy())
+                c = replace(c, points=targets.end_points.copy(), segment_start_points=targets.start_points.copy())
+            orientation_seconds = perf_counter() - orientation_start
+            input_metadata["orientation"] = dict(self.held_orientation_metadata,
+                application="source_displacement_before_rules" if parameters.orientation_field_displacement else "final_axes_only")
         targets, rules = apply_secondary_target_rules(
-            targets, candidate_mode=parameters.mode, bead_height_m=parameters.height_mm * 0.001,
+            targets, candidate_mode=candidate_mode, bead_height_m=parameters.height_mm * 0.001,
             bead_separation_m=parameters.separation_mm * 0.001,
             normal_continuity_rule=parameters.normal_continuity,
             bead_widths_m=c.bead_widths if field_widths is not None else None,
@@ -236,11 +354,17 @@ class Session:
         keep = np.asarray(rules["kept_indices"], dtype=int)
         widths = (np.asarray(c.bead_widths)[keep].copy() if field_widths is not None else
                   np.full(targets.count, parameters.width_mm * 0.001))
+        if orientation_field is not None and not parameters.orientation_field_displacement:
+            orientation_start = perf_counter()
+            targets = self.heat_orientation_solver.orient(targets, orientation_field, parameters.clamp_to_cone, parameters.cone_deg)
+            orientation_seconds += perf_counter() - orientation_start
         preview = Preview(uuid.uuid4().hex, self.revision, parameters, pose, contour, c, targets, rules,
                           c.source_points[keep], {"geometry_s": geometry_seconds,
                           "candidates_s": perf_counter() - candidate_start,
+                          "orientation_s": orientation_seconds,
                           "preview_s": perf_counter() - start}, cached,
-                          bead_widths_m=widths, input_metadata=input_metadata)
+                          bead_widths_m=widths, input_metadata=input_metadata, contour_orientation=contour_orientation,
+                          orientation_field=orientation_field)
         self.preview = preview
         event(self.output, "candidates", "finished", cycle=self.revision,
               seconds=preview.timings["candidates_s"], targets=targets.count)
@@ -249,7 +373,6 @@ class Session:
             phantom_start = perf_counter()
             event(self.output, "phantom", "started", cycle=self.revision)
             surface = self.preview_phantom(preview.token)
-            from dataclasses import replace
             preview = replace(preview, phantom_surface=surface,
                 timings={**preview.timings, "phantom_s": perf_counter() - phantom_start,
                          "preview_s": perf_counter() - start})
