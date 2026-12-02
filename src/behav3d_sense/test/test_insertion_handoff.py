@@ -97,3 +97,52 @@ def test_failed_export_keeps_prior_scan_and_output(tmp_path):
     report = tracker.observe(second, expected_segments_m=None, output_dir=tmp_path / "ok")
     assert report["previous_scan_mesh"] == str(before)
     assert list(occupied.iterdir()) == [occupied / "keep"]
+
+def _table_plane(scan, offset=0.0):
+    (scan.parent / "table_plane.json").write_text(json.dumps({"plane_model": [0, 0, 1, offset]}))
+
+
+def test_trimmed_tracker_writes_meshes_only_on_events(tmp_path):
+    wall = _surface((0.20, 0.05, 0.08), (0.0, 0.0, 0.0))
+    table = _surface((0.50, 0.30, 0.002), (-0.05, -0.10, -0.002))
+    lintel = _surface((0.12, 0.04, 0.03), (0.20, 0.0, 0.06))
+    tracker = InsertionTracker(trim_table=True, event_meshes_only=True)
+    no_print = np.empty((0, 2, 3))
+    before = _write(tmp_path / "before.ply", wall + table)
+    _table_plane(before)
+    baseline = tracker.observe(before, expected_segments_m=None, output_dir=tmp_path / "before")
+    assert baseline["status"] == "baseline"
+    assert list((tmp_path / "before").iterdir()) == [tmp_path / "before/insertion.json"]
+
+    after_folder = tmp_path / "next_scan"
+    after_folder.mkdir()
+    after_path = _write(after_folder / "after.ply", wall + table + lintel)
+    _table_plane(after_path, offset=0.20)
+    event = tracker.observe(after_path, expected_segments_m=no_print, output_dir=tmp_path / "after")
+    assert event["status"] == "insertion_detected"
+    assert event["table_plane"] == [0, 0, 1, 0]
+    assert event["clay_mesh"] == "clay.ply" and event["insert_mesh"] == "insert.ply"
+    clay = o3d.io.read_triangle_mesh(str(tmp_path / "after" / event["clay_mesh"]))
+    assert clay.has_triangles()
+    assert np.asarray(clay.vertices)[:, 2].min() >= 0.005
+
+    settled = _write(after_folder / "settled.ply", wall + table + lintel)
+    repeat = tracker.observe(settled, expected_segments_m=no_print, output_dir=tmp_path / "repeat")
+    assert repeat["status"] == "no_insertion"
+    assert repeat["clay_mesh"] is None and repeat["insert_mesh"] is None
+    assert repeat["last_insert_report"] == str(tmp_path / "after/insertion.json")
+    assert list((tmp_path / "repeat").iterdir()) == [tmp_path / "repeat/insertion.json"]
+
+
+def test_trimmed_tracker_requests_table_before_establishing_baseline(tmp_path):
+    wall = _surface((0.20, 0.05, 0.08), (0.0, 0.0, 0.0))
+    scan = _write(tmp_path / "scan.ply", wall)
+    tracker = InsertionTracker(trim_table=True, event_meshes_only=True)
+    no_print = np.empty((0, 2, 3))
+    missing = tracker.observe(scan, expected_segments_m=no_print, output_dir=tmp_path / "missing")
+    assert missing["status"] == "table_unknown"
+    assert missing["table_plane"] is None
+    _table_plane(scan)
+    available = tracker.observe(scan, expected_segments_m=no_print, output_dir=tmp_path / "available")
+    assert available["status"] == "baseline"
+    assert available["previous_scan_mesh"] is None

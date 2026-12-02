@@ -162,3 +162,41 @@ def test_open3d_distances_query_triangle_interiors():
     np.testing.assert_allclose(
         insertion_geometry._surface_distances(queries, cube), [0, 0.01], atol=1e-6
     )
+
+
+def test_table_trim_excludes_low_faces_and_keeps_insert(segment):
+    old = _clay()
+    added_table = _box((0.16, 0.12, 0.002), (0.25, 0, 0))
+    insert = _lintel()
+    current = old + added_table + insert
+    untrimmed = segment(old, current, expected_segments_m=[])
+    trimmed = segment(old, current, expected_segments_m=[], table_plane=(0, 0, -2, 0))
+    assert untrimmed.component_count == 2
+    assert trimmed.component_count == 1
+    assert not trimmed.insert_faces[:len(old.triangles) + len(added_table.triangles)].any()
+    assert trimmed.new_faces[-len(insert.triangles):].any()
+
+
+def test_table_trim_removes_triangle_crossing_clearance():
+    mesh = FixtureMesh(
+        vertices=np.array([
+            [0, 0, 0.004], [1, 0, 0.008], [0, 1, 0.008], [0, 0, 0.008],
+        ]),
+        triangles=np.array([[0, 1, 2], [3, 1, 2]]),
+        bounds=(),
+    )
+    result = insertion_geometry.table_foreground_mask(mesh, (0, 0, 1, 0), 0.005)
+    np.testing.assert_array_equal(result, [False, True])
+
+
+def test_area_threshold_applies_to_each_component(segment):
+    old = _clay()
+    fragments = _box((0.04, 0.04, 0.04), (0.30, 0, 0)) + _box((0.04, 0.04, 0.04), (0.40, 0, 0))
+    current = old + fragments + _lintel()
+    unfiltered = segment(old, current, expected_segments_m=[])
+    filtered = segment(old, current, expected_segments_m=[],
+                       config=insertion_geometry.InsertionConfig(min_cluster_area_m2=0.00003))
+    assert unfiltered.component_count == 3
+    assert filtered.component_count == 1
+    assert not filtered.new_faces[:len(old.triangles) + len(fragments.triangles)].any()
+    assert filtered.new_faces.any()

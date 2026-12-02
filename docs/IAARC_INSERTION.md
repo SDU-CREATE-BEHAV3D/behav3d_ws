@@ -1,67 +1,72 @@
-# IAARC insertion detection
+# IAARC insertion events
 
-The v2 field print loop analyses each completed TSDF reconstruction when
+The v2 field print loop evaluates each completed TSDF reconstruction when
 `insertion_detection_enabled` is true in
-`print_field_oriented_sequence_config.yaml`. The first reconstruction becomes
-the baseline. Later reconstructions compare with the preceding scan and
-exclude an envelope around the preceding completed dot or segment paths.
-Consecutive scans must use the same calibration and coordinates. The published
-scan frame defaults to `ur20_base_link`, as in the Behav3D workcell. Load the
-full Behav3D sensing package in the v2 print loop's Python environment.
+`print_field_oriented_sequence_config.yaml`. The ROS insertion tracker uses the
+first valid `table_plane.json` in the scan series as a fixed reference for the
+session. The scan frame defaults to `ur20_base_link`. Keep the camera calibration
+and table position fixed while printing.
 
-A coherent cluster of changed surfaces is flagged as an insertion. The detector
-segments the reconstructed mesh itself, so it needs no component model or
-learned segmentation. A batch with missing deposition evidence or skipped actions is recorded as
-unknown. Its scan becomes the next baseline. Insert surfaces are retained for the rest of the run as clay
-observations are refreshed.
+Detection screens for coherent new surfaces outside the preceding bead paths.
+The live profile uses a 5 mm clearance above the table and requires 16 cm² of
+exposed surface per candidate cluster. A smaller or partly occluded component
+can fall below this setting. The figures are the profile validated on the
+recorded Rob|Arch Group 2 run. The profile uses only measured 3D geometry.
 
-## Offline replay
+## ROS events and meshes
 
-Use the Behav3D reconstruction environment with Open3D, NumPy, SciPy and PyYAML.
-From the repository root, replay saved results using a fresh output directory.
+```bash
+ros2 topic echo /behav3d/insertion/events std_msgs/msg/String
+```
+
+A message is published only on an insertion cycle, after the cycle's
+`insertion/insert.ply`, `insertion/clay.ply`, and `insertion/insertion.json` have
+been written together. Its JSON payload identifies the scan and contains the
+mesh paths, coordinate frame, and units. The insert file also holds earlier
+insert surfaces retained during the current run. The clay file holds the
+remaining foreground. Paths are local to the node's filesystem.
+
+Other cycles write a status record only. `last_insert_report` points to the most
+recent event in the run. `baseline`, `deposition_unknown`, and `table_unknown`
+identify insufficient comparison evidence. The full TSDF scene continues to
+feed target generation and the existing RViz display.
+
+## Validate an archived run through ROS 2
+
+Source ROS 2 Jazzy and use a Python environment with rclpy, Open3D, NumPy,
+SciPy, and PyYAML. From the repository root, run the validation with a fresh
+output directory. The script starts the replay in a separate ROS process,
+receives its events, and verifies the event files. Set the expected cycles
+from the actual placement record or adjacent RGB frames.
+
+```bash
+PYTHONPATH="$PWD/src/behav3d_sense:$PYTHONPATH" python3 \
+  scripts/validate_ros_insertion_replay.py /path/to/capture-session \
+  --output-dir /path/to/validation \
+  --expected-cycles 4 20 21 --expected-scan-count 40 \
+  --target-position-scale 1000
+```
+
+The archive should include `field_loop/cycle_NNNN/scan/reconstruct/` with
+`tsdf_surface_mesh.stl` or the PLY equivalent and its `table_plane.json`. The
+preceding cycle supplies its target YAML and saved runtime config. The
+millimetre override is for the older Group 2 archive. The report lists the
+received messages, validates that the separated meshes exist by the time the
+message arrives, and audits each reconstructed cycle.
+
+The same ROS profile can publish archival events directly to an already
+running subscriber.
 
 ```bash
 PYTHONPATH="$PWD/src/behav3d_sense:$PYTHONPATH" python3 -m \
-  behav3d_sense.reconstruct.replay_insertions run /path/to/capture-session \
-  --output-dir /path/to/replay-results
+  behav3d_sense.reconstruct.ros_replay_insertions run /path/to/capture-session \
+  --output-dir /path/to/replay-results --target-position-scale 1000
 ```
 
-Run replay expects `field_loop/cycle_NNNN/scan/reconstruct/tsdf_surface_mesh.stl`
-or the PLY equivalent. Scan N is paired with scan N-1 and the previous cycle's
-`candidates/targets.yaml` and saved runtime config. Target archives record issued
-actions. They give a conservative envelope for clay in offline replay. See
-`replay_insertions run --help` for known frame, target unit, yaw, and bead-envelope
-overrides for legacy captures.
+## Standalone geometry replay
 
-For an insertion pause with no clay deposition between two scans, use the
-pair command.
-
-```bash
-PYTHONPATH="$PWD/src/behav3d_sense:$PYTHONPATH" python3 -m \
-  behav3d_sense.reconstruct.replay_insertions pair before.stl after.stl \
-  --no-deposition --output-dir /path/to/pair-results
-```
-
-To analyse a pair with deposition, supply `--targets-yaml` for that interval.
-Replay writes `replay.json` with the flag and report location for each scan.
-
-## Orientation field handoff
-
-The live loop places a record next to each reconstructed scan mesh under
-`insertion/`. Replay creates the same record in the selected results directory.
-
-| File | Contents |
-| --- | --- |
-| `insertion.json` | `insertion_detected` for this scan pair, status, frame, units and paths to the mesh outputs. |
-| `clay.ply` | Remaining observed surfaces, including the surrounding clay. |
-| `insert.ply` | Observed insert triangles retained from detections in this run. |
-
-The mesh names in JSON are relative to the record. A missing surface has a
-null path. The insert mesh remains available on cycles with no new detection.
-`baseline` and `deposition_unknown` identify intervals without sufficient
-comparison evidence. Existing target generation still receives the complete
-TSDF mesh. The individual meshes are available for the orientation update.
-
-These are reconstructed surfaces and a geometry-based insertion flag. Establish
-the detection thresholds on saved runs before trialling the detector in the
-workcell. Visibility changes across scans can produce apparent additions.
+Without ROS, use `behav3d_sense.reconstruct.replay_insertions` to examine
+surface changes with the original geometry comparison. Its `run` mode uses
+the archived target envelope and its `pair` mode accepts two scan meshes plus
+either `--no-deposition` or `--targets-yaml`. Use the ROS replay above to validate
+the live table-trimmed profile and insertion events.

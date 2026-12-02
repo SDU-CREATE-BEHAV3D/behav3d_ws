@@ -261,7 +261,7 @@ def _positive(value: str) -> float:
     return number
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, tracker_factory=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="mode", required=True)
     pair = subparsers.add_parser("pair", help="compare two explicit reconstructed scan meshes")
@@ -287,7 +287,8 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         config = InsertionConfig()
-        tracker = InsertionTracker(config=config)
+        tracker = InsertionTracker(config=config) if tracker_factory is None else tracker_factory(config)
+        config = tracker.config
         if args.mode == "pair":
             output, records = _replay_pair(tracker, args)
         else:

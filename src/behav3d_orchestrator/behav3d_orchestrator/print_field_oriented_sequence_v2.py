@@ -1288,12 +1288,11 @@ class PrintFieldOrientedSequenceV2Node(Node):
     ) -> None:
         log = self.get_logger()
         try:
-            from behav3d_sense.reconstruct.insertion import (
-                InsertionTracker, expected_deposition_radius_m,
-            )
+            from behav3d_sense.reconstruct.insertion import expected_deposition_radius_m
+            from behav3d_sense.reconstruct.ros_insertion import ROSInsertionTracker
 
             if self._insertion_tracker is None:
-                self._insertion_tracker = InsertionTracker()
+                self._insertion_tracker = ROSInsertionTracker(self)
                 if baseline_path:
                     self._insertion_tracker.seed_baseline(baseline_path, frame_id=frame_id)
             expected_radius_m = None
