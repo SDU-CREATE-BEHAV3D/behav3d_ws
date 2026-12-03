@@ -1,8 +1,9 @@
 # J1 Desktop Workbench
 
 A persistent simulation session using PyVista/VTK, PyVistaQt, PySide6 and DDS
-visualization helpers. Uses the existing `behav3d` environment; no ROS, web
-server or additional dependencies are required. Production text and the UI
+visualization helpers. Uses the existing `behav3d` environment; no ROS or web
+server is required. Optional collision checking uses `python-fcl` and `pycollada`,
+included in the requirements. Production text and the UI
 are in English, including numeric formatting.
 
 ## Launch from the repository root
@@ -14,6 +15,33 @@ are in English, including numeric formatting.
 The existing `run_simulation.cmd` launcher retains the reference loop.
 
 ## Controls
+
+In **Fixed mode only · mm**, **Source separation** controls the minimum distance
+along the contour between selected candidate sources. **Minimum endpoint
+separation** independently controls the final 3D endpoint distance, both before
+and after collision search. Editing only the endpoint threshold keeps the
+generated sources and their initial displacements unchanged. Neighbor retries
+also use the source threshold for arc-length spacing and the endpoint threshold
+for 3D spacing. Both built-in defaults are 38 mm. Old defaults/states containing
+one `separation_mm` initialize both new fields to that value; explicitly saved
+new values take precedence. Saved history geometry is not regenerated.
+
+**Source sampling step** (default 3 mm) is the interval between possible sources
+on the contour; it is separate from the distance between selected sources.
+Width-field mode retains its width/overlap-dependent spacing for both stages,
+so the two fixed-mode separation controls are disabled there.
+
+When a preview is shorter than requested, one **Batch shortfall** line reports
+requested → generated → accepted counts and only nonzero causes: too few
+eligible contour samples, source arc-length spacing (fixed or width-field),
+the existing gradient-walk final-phi rule, 3D endpoint spacing after target
+displacement, unresolved collision/orientation search after any neighbor
+retries, and endpoint spacing after that search. Loss counts sum to the missing
+beads. Full batches receive no extra line; individual source rejections remain
+in the collision inspector. These are counters only: candidate selection and
+rules are unchanged, with no second generation pass. The compact accounting is
+also retained with accepted-cycle input metadata and, for short previews, the
+existing candidates-finished telemetry record.
 
 **Clear beads** restarts at cycle 0 with the current goal, scan, added mesh
 placements, parameters, display options and camera. It clears DDS deposits,
@@ -68,7 +96,8 @@ The heat experiment remains available separately as `contour_heat_lift`, below.
 Each mode retains its own parameters when switching; accepted target axes and
 positions remain recorded in state/history.
 
-This experiment uses one constant axis per bead and has no collision search.
+This experiment uses one constant axis per bead. The optional shared collision
+filter can search alternative orientations after the nominal target rules.
 As in existing modes, YAML target Z also orients the bead in DDS; tool and
 material axes have not yet been separated. Saved target axes and parameters
 are used by state/history playback. Existing modes remain unchanged.
@@ -126,8 +155,122 @@ independently in the layer list. Previously saved fields with contour seeds stay
 held when opened; the panel identifies them and asks for Update to use occupied
 vertices. The heat distance is still an approximation and vector averaging and
 final barycentric interpolation can still produce local artifacts. This is a
-comparison mode, with no collision search.
+comparison mode. The shared collision filter is available independently.
 Saved defaults and states retain both modes and their separate parameters.
+
+### Optional tool collision checking
+
+For inspection, enable **Layers → Collision checks · tool phantom**. The
+**Collision debug · display only** panel selects a source candidate and each
+orientation attempt, including rejected candidates. It displays the complete
+tool at the exact endpoint pose used by the checker, with adjustable opacity
+(default 0.20). Red means collision or insufficient separation; green means
+clear. A small sphere marks the endpoint. One tool mesh is displayed at a time;
+changing selection, visibility or opacity does not recalculate candidates or
+reset the camera. The selected candidate's final disposition, attempt reason
+and measured clearance (when available) appear below the selectors.
+
+Attempts outside the cone or other remaining goal constraints have
+an explanation but no tool phantom, since those poses never reached the
+collision checker. The panel also reports how many candidates were removed by
+the original endpoint spacing before collision checking. Checked candidates
+removed by final spacing are labelled separately. Attempt records are saved
+with the cycle inputs; the mesh is shared across poses rather than copied per
+attempt. The overlay shows the actual tool surface; minimum separation remains
+a distance threshold, not an inflated display mesh.
+
+Enable **Collision checking · all modes → Enable collision checking**. It is
+off by default and does not change candidate generation or existing scalar/rule
+modules. FCL checks the complete tool triangle mesh, including the nozzle,
+against the current scan, accepted DDS surface and added obstacles, **only at
+the endpoint pose that generates the bead**. This applies to the nominal target
+and every searched orientation, for both line and dot mode. There is no
+TCP exclusion region. Triangle intersections are checked directly; positive
+clearance uses minimum triangle-surface distance. Watertight connected
+components also receive an inside/outside containment test; open surfaces do
+not define a solid interior.
+
+**Workcell Xacro** selects the live `workcell_macro.xacro`. In a repository
+checkout this is found automatically under
+`src/custom_workcell/ur20_workcell/urdf/`. The local standalone installation
+stores its selected path in local defaults. Every preview reads the file;
+changes rebuild the checker. Placement uses the **original checker's registered
+translation and rotation** from `lib_scalar.extruder_collision`: XYZ
+`(-0.00551, 0.47304, 0.0822)` metres and RPY `(1.5641113421, 0, 0)` radians.
+The full inverse transform places that registered nozzle TCP at the target
+endpoint. It does not place the mesh origin at the target or substitute the
+current robot TCP from Xacro. The checker and phantom share the same placement
+method and existing target-roll convention. The tool mesh and scale are read
+from the `clay_extruder` collision element; URDF attachment/collision offsets are
+not baked into the model. **Tool mesh override** accepts another COLLADA file
+expressed in the original collision mesh frame. Intrinsic COLLADA scene
+transforms and declared units are retained. The ROS planner and workcell files
+are unchanged.
+
+Controls:
+
+- **Minimum separation (mm)**: default 2; 0 checks intersection/contact only.
+- **Angular step (degrees)**: default 5. Try nominal, +5, -5, +10, -10, etc.
+- **Maximum deviation (degrees)**: default 30; 0 rejects blocked poses without
+  searching. The exact limit is also tried when not divisible by the step.
+- **Retry neighboring contour sources**: off by default. After all allowed
+  orientations at an original source collide or fail the remaining geometric
+  constraints, try nearby sources on its sampled contour branch.
+- **Neighbors per side**: default 2; configurable from 1 to 100. Try -1, +1,
+  -2, +2, etc., stopping at the first valid replacement. With 3 mm source
+  spacing, this normally covers 3 and 6 mm per side; the endpoint interval can
+  be shorter. Left/right follow the polyline order, not world axes. Open curves
+  stop at endpoints; closed curves wrap without duplicate samples. A junction
+  with no unique continuation is not traversed, and nearby disconnected lines
+  are never used as neighbors.
+
+Each neighboring source regenerates the target with the current candidate mode,
+orientation configuration and existing target rules; a held orientation field
+is reused without recalculation. Its width is sampled again in width-field
+mode. Angular collision search is then applied at that neighbor's endpoint.
+Collision-free nominal sources have priority and keep their positions. Neighbor
+retries check contour arc-length source spacing and 3D endpoint spacing against
+those sources and any recovered targets. A sampled source cannot be reused.
+Rejected sources are retried in their original priority order. Width-field
+spacing uses the new width and configured overlap. Only candidates rejected by
+collision search receive neighbor retries; earlier endpoint-spacing removals do
+not. Debug attempts identify each signed neighbor step and source position,
+and the log reports tried/recovered counts. Targets, widths, previews and saved
+cycle data use the selected replacement geometry. Saved defaults/states retain
+the checkbox and count.
+
+Search rotates around the goal normal at the original contour source and moves
+the target with that rotation, then projects onto the same goal component.
+Candidates that jump to another component or violate the existing cone are
+skipped. Projection onto the goal remains active without a distance-tolerance
+rejection; the former goal-projection-tolerance setting is ignored when loading
+old defaults or states and is no longer shown in the panel. Collision orientation search does not
+apply an additional endpoint-phi occupancy/finite-value filter; the actual tool
+mesh and scene determine intersection and minimum separation. Existing phi
+usage in scalar analysis and candidate modes is unchanged. The
+verified pose is not clamped or otherwise moved afterward. The original source
+sampling/priority and spacing remain intact; endpoint spacing is checked again
+after rotation. Blocked candidates are dropped when neighbor retries are off or
+all allowed neighbors fail, so a batch may be shorter. No global source refill
+is performed. Turning collision checking off restores
+the original pipeline without constructing a collision checker.
+
+This is an endpoint tool-versus-current-scene filter, not robot motion planning
+or continuous swept-volume validation. Segment starts, intermediate poses,
+the arm, approach motions and newly proposed deposits against later targets
+within the same batch are outside its scope. The path sampling setting from
+earlier versions is ignored when loading old defaults or states.
+
+The preview log shows checked, rotated and rejected counts. Accepted-cycle
+input metadata records per-candidate results, the registered checker calibration
+and its complete placement matrix, the source robot TCP (marked as not applied), and hashed Xacro
+and tool-mesh snapshots; shared geometry is stored once per hash. State archives
+include those inputs. Reopened states use their saved geometry and the current
+registered-checker placement convention; previous accepted-cycle records are retained.
+select the live Xacro again to adopt subsequent workcell changes. Changing the
+Xacro or mesh after preview requires regenerating candidates before accepting.
+FCL geometry is cached across parameter edits and rebuilt when the scene or
+tool inputs change; it is not accumulated per cycle.
 
 ### Visual cycle timeline
 
@@ -268,7 +411,7 @@ the active goal; Paper looks from +X/-Y and above, with world Z kept upright.
   slashes or a raw string, for example `r"C:\scans\new_scan.stl"`.
   The launch arguments `--scan-mesh`, `--scan-scale` and `--scan-yaw` override
   these startup preferences. Restart to load a different scan.
-- `Parameters`: bead width/height, source spacing, candidate count, separation,
+- `Parameters`: bead width/height, source sampling step, candidate count, independent source/endpoint separations,
   walk, orientation, clearance and deposition fraction.
 - `SimulationOptions`: voxel size, threshold, surface step, domain padding and checkpoints.
 - `DisplayOptions`: material, face/edge/phantom/domain opacity, camera controls,
@@ -328,7 +471,7 @@ and material coefficients adjust lighting rather than gamma correction.
   Paper framing explicitly marks the camera as configured, and snapshots read
   the renderer camera directly to avoid PyVista's lazy default-view reset.
 
-Next-batch controls include mode, count, source spacing, target separation,
+Next-batch controls include mode, count, source sampling step, source separation and minimum endpoint separation,
 bead width and height, clearance, deposition fraction, walk parameters,
 orientation and normal continuity. Changes affect future batches only.
 Defaults remain 3 mm source spacing, 42 x 20 mm beads and one extra subdivision
@@ -339,7 +482,7 @@ of the stored goal field.
 **Width mode** selects `fixed` or `field`. The panel explicitly marks the active
 mode and disables the other mode's inputs:
 
-- **Fixed mode only · mm**: Bead width and Separation. Uses the configured goal,
+- **Fixed mode only · mm**: Bead width, Source separation and Minimum endpoint separation. Uses the configured goal,
   including the extra subdivision in the standard launch.
 - **Width field mode only · mm**: Width field NPZ, Minimum bead width, Maximum
   bead width and Within-batch overlap. Uses the original goal without the extra

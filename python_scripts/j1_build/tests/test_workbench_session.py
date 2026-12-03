@@ -22,7 +22,7 @@ from lib_scalar.print_targets import write_line_targets_yaml
 
 # Regression fixtures remain independent of editable startup preferences.
 BASE = Parameters(mode="gradient_lift", source_spacing_mm=3, count=7,
-    separation_mm=16, width_mm=42, height_mm=20, walk_distance_mm=12,
+    source_separation_mm=16, endpoint_separation_mm=16, width_mm=42, height_mm=20, walk_distance_mm=12,
     walk_step_mm=1, walk_max_steps=32, walk_start_fraction=0.25, tangent_sign=1,
     clamp_to_cone=False, cone_deg=45, normal_continuity=True, clearance_mm=0,
     deposit_mode="line", line_fraction=0.22)

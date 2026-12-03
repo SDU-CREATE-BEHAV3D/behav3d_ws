@@ -22,7 +22,7 @@ from workbench.state import save_state, load_state
 from lib_scalar.compute_phi_mask import make_scan_scene, query_scan_z_with_vertical_rays
 
 PARAMETERS = replace(Parameters(), width_mm=32, height_mm=12, count=3,
-                     separation_mm=32, normal_continuity=False)
+                     source_separation_mm=32, endpoint_separation_mm=32, normal_continuity=False)
 VIEW = dict(display=asdict(DisplayOptions()), camera=dict(position=(1, -2, 1),
     focal_point=(0, 0, 0), up=(0, 0, 1), parallel_scale=0.4,
     parallel_projection=True, view_angle=30))

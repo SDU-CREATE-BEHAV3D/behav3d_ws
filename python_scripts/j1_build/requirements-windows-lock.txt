@@ -95,3 +95,6 @@ wcwidth==0.9.4
 Werkzeug==3.1.9
 widgetsnbextension==4.0.16
 zipp==4.1.2
+python-fcl==0.7.0.11
+pycollada==0.9.3
+Cython==3.3.2

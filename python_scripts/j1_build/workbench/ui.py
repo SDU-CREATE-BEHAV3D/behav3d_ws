@@ -323,7 +323,7 @@ class Workbench(QtWidgets.QMainWindow):
         form = self._group(column, "Next batch · mm")
         self._combo(form, "Mode", "mode", ["gradient_lift", "gradient_walk", "z_lift", "contour_tangent_lift", "contour_heat_lift"], "gradient_lift")
         for label, name, val, low, high in [
-            ("Source spacing", "source_spacing_mm", 3.0, 0.1, 50),
+            ("Source sampling step", "source_spacing_mm", 3.0, 0.1, 50),
             ("Candidates", "count", 7, 1, 100),
             ("Bead height", "height_mm", 20.0, 1, 100),
             ("Clearance", "clearance_mm", 0.0, -50, 50)]:
@@ -334,10 +334,46 @@ class Workbench(QtWidgets.QMainWindow):
         self._check(cone_form, "Clamp orientation to cone", "clamp_to_cone", False)
         self._number(cone_form, "Cone angle (degrees)", "cone_deg", 45.0, 0, 90).setToolTip(
             "Maximum tilt from world +Z. Shared by all modes. When orientation controls displacement, this limit is applied before the lift.")
+        collision_form = self._group(column, "Collision checking · all modes")
+        self._check(collision_form, "Enable collision checking", "collision_enabled", False)
+        self.collision_group = QtWidgets.QGroupBox("Tool geometry and orientation search")
+        collision_form.addRow(self.collision_group)
+        details = QtWidgets.QFormLayout(self.collision_group)
+        note = QtWidgets.QLabel("Checks the whole tool at the bead-generating endpoint using the original checker's registered translation and rotation. The current robot TCP from Xacro does not replace that calibration. Tries the nominal pose, then alternating angles around the source's goal normal. Blocked candidates are removed.")
+        note.setWordWrap(True)
+        details.addRow(note)
+        for label, name, pattern, placeholder in (
+            ("Workcell Xacro", "collision_xacro_path", "Workcell Xacro (*.xacro *.urdf)", "Auto · workcell_macro.xacro in this repository"),
+            ("Tool mesh override", "collision_mesh_path", "COLLADA tool mesh (*.dae)", "Auto · collision mesh referenced by the Xacro")):
+            row = QtWidgets.QWidget()
+            layout = QtWidgets.QHBoxLayout(row)
+            layout.setContentsMargins(0, 0, 0, 0)
+            entry = QtWidgets.QLineEdit(getattr(self.parameter_defaults, name))
+            entry.setPlaceholderText(placeholder)
+            entry.editingFinished.connect(self.parameters_changed)
+            self.controls[name] = entry
+            button = QtWidgets.QPushButton("Browse…")
+            button.clicked.connect(lambda checked=False, target=entry, title=label, types=pattern: self.choose_collision_file(target, title, types))
+            layout.addWidget(entry)
+            layout.addWidget(button)
+            details.addRow(label, row)
+        for label, name, value, low, high in (
+            ("Minimum separation (mm)", "collision_clearance_mm", 2., 0, 50),
+            ("Angular step (degrees)", "collision_angle_step_deg", 5., .1, 90),
+            ("Maximum deviation (degrees)", "collision_max_angle_deg", 30., 0, 90)):
+            self._number(details, label, name, value, low, high)
+        self.controls["collision_max_angle_deg"].setToolTip("Set 0 to reject collisions without searching. Search also respects the shared orientation cone.")
+        self._check(details, "Retry neighboring contour sources", "collision_retry_neighbors", False)
+        self._number(details, "Neighbors per side", "collision_neighbors_per_side", 2, 1, 100).setToolTip(
+            "After the original source's angular search fails, try -1, +1, -2, +2, etc. on the same sampled contour branch. Source sampling step controls the distance between neighbors.")
+        self.controls["collision_retry_neighbors"].toggled.connect(self.controls["collision_neighbors_per_side"].setEnabled)
+        self.controls["collision_neighbors_per_side"].setEnabled(self.controls["collision_retry_neighbors"].isChecked())
+        self.controls["collision_enabled"].toggled.connect(self.collision_group.setEnabled)
+        self.collision_group.setEnabled(self.controls["collision_enabled"].isChecked())
         self.orientation_group = QtWidgets.QGroupBox("Contour tangent orientation · experimental")
         column.addWidget(self.orientation_group)
         orientation_form = QtWidgets.QFormLayout(self.orientation_group)
-        note = QtWidgets.QLabel("Sequence field selects sources. Targets lift from the source along the averaged contour perpendicular, toward available space. The same direction orients the tool. Set window 0 for local directions. No collision search.")
+        note = QtWidgets.QLabel("Sequence field selects sources. Targets lift from the source along the averaged contour perpendicular, toward available space. The same direction orients the tool. Set window 0 for local directions.")
         note.setWordWrap(True)
         orientation_form.addRow(note)
         self._number(orientation_form, "Contour averaging window (mm)", "orientation_window_mm", 40., 0, 500).setToolTip(
@@ -371,7 +407,10 @@ class Workbench(QtWidgets.QMainWindow):
         column.addWidget(fixed_box)
         fixed_form = QtWidgets.QFormLayout(fixed_box)
         self._number(fixed_form, "Bead width", "width_mm", 42.0, 1, 150)
-        self._number(fixed_form, "Separation", "separation_mm", 38.0, 0, 200)
+        self._number(fixed_form, "Source separation", "source_separation_mm", 38.0, 0, 200).setToolTip(
+            "Distance along the contour between selected sources. Changing this can reselect the candidate sources.")
+        self._number(fixed_form, "Minimum endpoint separation", "endpoint_separation_mm", 38.0, 0, 200).setToolTip(
+            "Minimum 3D distance between final endpoints in the current batch, before and after collision search. Changing only this keeps the selected sources fixed.")
         field_box = QtWidgets.QGroupBox("Width field mode only · mm")
         column.addWidget(field_box)
         field_form = QtWidgets.QFormLayout(field_box)
@@ -405,6 +444,7 @@ class Workbench(QtWidgets.QMainWindow):
             ("environment", "Environment · scan + added meshes", True),
             ("deposits", "Bead surface", True), ("bead_edges", "Bead edges", False),
             ("domain", "DDS domain", False), ("contour", "Phi contour", True),
+            ("collision_debug", "Collision checks · tool phantom", False),
             ("orientation_vectors", "Contour orientation · vectors", True),
             ("orientation_samples", "Contour orientation · samples", True),
             ("orientation_tangents", "Contour orientation · tangents", False),
@@ -426,6 +466,23 @@ class Workbench(QtWidgets.QMainWindow):
             form.addRow(widget)
         for key in ("target_history", "target_preview", "target_imported"):
             self.layers[key].setToolTip("Selected start/endpoint frames. X red, Y green, Z blue. Z follows the target; X/Y complete a stable display frame because YAML stores O and Z only.")
+        debug_form = self._group(column, "Collision debug · display only")
+        self.collision_candidate = QtWidgets.QComboBox()
+        self.collision_attempt = QtWidgets.QComboBox()
+        self.collision_candidate.currentIndexChanged.connect(self._collision_debug_candidate)
+        self.collision_attempt.currentIndexChanged.connect(self._draw_collision_debug)
+        debug_form.addRow("Candidate", self.collision_candidate)
+        debug_form.addRow("Orientation attempt", self.collision_attempt)
+        self.collision_debug_opacity = QtWidgets.QDoubleSpinBox()
+        self.collision_debug_opacity.setRange(.02, 1.)
+        self.collision_debug_opacity.setSingleStep(.05)
+        self.collision_debug_opacity.setValue(self.display_defaults.collision_debug_opacity)
+        self.collision_debug_opacity.valueChanged.connect(self._draw_collision_debug)
+        debug_form.addRow("Tool phantom opacity", self.collision_debug_opacity)
+        self.collision_debug_status = QtWidgets.QLabel("Enable collision checking to inspect endpoint poses.")
+        self.collision_debug_status.setWordWrap(True)
+        debug_form.addRow(self.collision_debug_status)
+        self.collision_debug_preview = None
         self.target_starts = QtWidgets.QCheckBox("Target starts · XYZ")
         self.target_starts.setChecked(self.display_defaults.target_show_starts)
         self.target_endpoints = QtWidgets.QCheckBox("Target endpoints · XYZ (DDS)")
@@ -567,8 +624,14 @@ class Workbench(QtWidgets.QMainWindow):
         self.fixed_width_group.setEnabled(not active)
         self.field_width_group.setEnabled(active)
         self.width_note.setText(
-            "FIELD ACTIVE · Original goal mesh; no extra subdivision. Width range and overlap control the next batch. Height and 3D source spacing remain shared."
-            if active else "FIXED ACTIVE · Fixed width and separation. Uses the configured goal mesh with its existing subdivision.")
+            "FIELD ACTIVE · Original goal mesh; no extra subdivision. Width range and overlap determine source and endpoint separation. Height and source sampling step remain shared."
+            if active else "FIXED ACTIVE · Independent source separation along the contour and minimum endpoint separation in 3D. Uses the configured goal mesh with its existing subdivision.")
+
+    def choose_collision_file(self, target, title, types):
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(self, title, target.text(), types)
+        if path:
+            target.setText(path)
+            self.parameters_changed()
 
     def parameters(self):
         values = {}
@@ -594,6 +657,7 @@ class Workbench(QtWidgets.QMainWindow):
             goal_opacity=self.goal_opacity.value(), goal_lighting=self.goal_lighting.isChecked(),
             domain_opacity=self.domain_opacity.value(), light_intensity=self.light_intensity.value(),
             phantom_opacity=self.phantom_opacity.value(), bead_material=self.bead_material.currentText(),
+            collision_debug_opacity=self.collision_debug_opacity.value(),
             goal_edge_opacity=self.edge_opacity["goal_edges"].value(), bead_edge_opacity=self.edge_opacity["bead_edges"].value(),
             contact_shading=self.contact_shading.isChecked(), camera_controls=self.camera_controls.currentText(),
             target_axis_length_mm=self.target_axis_length.value(), target_axis_thickness=self.target_axis_thickness.value(),
@@ -638,7 +702,7 @@ class Workbench(QtWidgets.QMainWindow):
         pairs = [(self.controls[key], value) for key, value in values.items() if key in self.controls]
         pairs += [(self.layers[key], value) for key, value in display.layers.items() if key in self.layers]
         pairs += [(getattr(self, key), getattr(display, key)) for key in (
-            "goal_opacity", "goal_lighting", "domain_opacity", "light_intensity", "phantom_opacity",
+            "goal_opacity", "goal_lighting", "domain_opacity", "light_intensity", "phantom_opacity", "collision_debug_opacity",
             "bead_material", "contact_shading", "camera_controls")]
         pairs += [(self.edge_opacity["goal_edges"], display.goal_edge_opacity),
                   (self.edge_opacity["bead_edges"], display.bead_edge_opacity), (self.run_count, display.run_cycles),
@@ -658,7 +722,9 @@ class Workbench(QtWidgets.QMainWindow):
         finally:
             del blockers
         self.sync_width_controls()
+        self.collision_group.setEnabled(self.controls["collision_enabled"].isChecked())
         configure_navigation(self.plotter, self.camera_controls.currentText())
+        self.controls["collision_neighbors_per_side"].setEnabled(self.controls["collision_retry_neighbors"].isChecked())
         self.orientation_group.setEnabled(self.controls["mode"].currentText() == "contour_tangent_lift")
         self.heat_orientation_group.setEnabled(self.controls["mode"].currentText() == "contour_heat_lift")
         self.loaded_targets = None
@@ -1041,6 +1107,18 @@ class Workbench(QtWidgets.QMainWindow):
                     self.orientation_field_status.setText(f"Field updated at cycle {info['updated_at_cycle']} · {field_status}")
                 self.log.appendPlainText(f"Preview · {len(p.candidates.sampling_points)} sources → {p.targets.count} targets · "
                     f"{p.timings['preview_s']:.2f} s · contour {'cached' if p.geometry_cached else 'recomputed'}")
+                from .batch_diagnostics import shortfall_message
+                message = shortfall_message(p.rules["batch_accounting"])
+                if message:
+                    self.log.appendPlainText(message)
+                if p.parameters.collision_enabled:
+                    info = p.rules["collision"]
+                    self.log.appendPlainText(f"Collision checking · {info['checked']} checked · {info['rotated']} rotated · "
+                        f"{info['rejected']} blocked · {info['endpoint_spacing_removed_after_search']} removed by final spacing · "
+                        f"{p.timings['collision_s']:.2f} s")
+                    if p.parameters.collision_retry_neighbors:
+                        self.log.appendPlainText(f"Contour neighbor retry · {info.get('neighbor_sources_tried', 0)} sources tried · "
+                            f"{info.get('neighbor_recovered', 0)} recovered")
                 if not p.targets.count:
                     self.running = False
             else:
@@ -1168,6 +1246,7 @@ class Workbench(QtWidgets.QMainWindow):
         self.layer_changed(layer, self.layers[layer].isChecked())
 
     def _preview_scene(self, preview):
+        self._collision_debug_scene(preview)
         self._orientation_scene(preview)
         self._draw_phantom(preview.phantom_surface)
         c = preview.contour
@@ -1182,6 +1261,7 @@ class Workbench(QtWidgets.QMainWindow):
             QtCore.QTimer.singleShot(0, lambda: self.submit("offset"))
 
     def _clear_preview(self):
+        self._collision_debug_scene(None)
         self._orientation_scene(None)
         self._draw_phantom(None)
         self._target_frames("target_preview", np.empty((0, 3)), np.empty((0, 3)))
@@ -1238,6 +1318,8 @@ class Workbench(QtWidgets.QMainWindow):
             self.actors["orientation_heat"].SetVisibility(self.layers["orientation_heat"].isChecked())
 
     def layer_changed(self, key, checked):
+        if key == "collision_debug":
+            self._draw_collision_debug()
         if key in {"target_history", "target_preview", "target_imported"}:
             if checked:
                 if key == "target_history" and self.latest is not None:
@@ -1266,6 +1348,64 @@ class Workbench(QtWidgets.QMainWindow):
             self.submit("offset")
         if key == "phantom" and checked and self.preview and not self.busy and self.actors.get("phantom") is None:
             self.submit("phantom")
+        self.plotter.render()
+
+    def _collision_debug_scene(self, preview):
+        self.collision_debug_preview = preview
+        data = getattr(preview, "collision_debug", None)
+        blocker = QtCore.QSignalBlocker(self.collision_candidate)
+        self.collision_candidate.clear()
+        if data:
+            for record in data["candidates"]:
+                self.collision_candidate.addItem(f"Source {record['source_index'] + 1} · {record['reason']}")
+            selected = next((i for i, record in enumerate(data["candidates"]) if not record["retained"]), 0)
+            self.collision_candidate.setCurrentIndex(selected)
+        del blocker
+        self._collision_debug_candidate()
+
+    def _collision_debug_candidate(self, *_):
+        data = getattr(self.collision_debug_preview, "collision_debug", None)
+        index = self.collision_candidate.currentIndex()
+        blocker = QtCore.QSignalBlocker(self.collision_attempt)
+        self.collision_attempt.clear()
+        if data and index >= 0:
+            for attempt in data["candidates"][index]["attempts"]:
+                neighbor = f"Neighbor {attempt['neighbor_step']:+d} · " if "neighbor_step" in attempt else "Original · "
+                self.collision_attempt.addItem(f"{neighbor}{attempt['angle_deg']:+g}° · {attempt['reason']}")
+        del blocker
+        self._draw_collision_debug()
+
+    def _draw_collision_debug(self, *_):
+        for key in ("collision_debug", "collision_endpoint"):
+            self.plotter.remove_actor(key, render=False)
+            self.actors.pop(key, None)
+        preview = self.collision_debug_preview
+        data = getattr(preview, "collision_debug", None)
+        candidate, attempt_index = self.collision_candidate.currentIndex(), self.collision_attempt.currentIndex()
+        if not data or candidate < 0 or attempt_index < 0:
+            self.collision_debug_status.setText("No collision checks in this preview.")
+            return
+        record = data["candidates"][candidate]
+        attempt = record["attempts"][attempt_index]
+        spacing = preview.rules.get("endpoint_spacing_removed", 0)
+        distance = attempt.get("distance_mm")
+        detail = f" · clearance {distance:.3f} mm" if distance is not None else ""
+        self.collision_debug_status.setText(f"{record['reason']}. Attempt: {attempt['reason']}{detail}. "
+            f"Required separation: {preview.parameters.collision_clearance_mm:g} mm. "
+            f"{spacing} candidates removed by endpoint spacing before this checker. "
+            "Red: collision/separation failure. Green: clear. One tool pose at a time.")
+        if not self.layers["collision_debug"].isChecked() or not attempt["checked"]:
+            self.plotter.render()
+            return
+        tool = data["tool"]
+        transform = tool.world_transform(attempt["endpoint"], attempt["axis"])
+        vertices = tool.vertices @ transform[:3, :3].T + transform[:3, 3]
+        color = "#e85b48" if attempt["collides"] else "#52b98a"
+        self.actors["collision_debug"] = self.plotter.add_mesh(polydata(vertices, tool.faces), name="collision_debug",
+            color=color, opacity=self.collision_debug_opacity.value(), lighting=False,
+            pickable=False, reset_camera=False, render=False)
+        self.actors["collision_endpoint"] = self.plotter.add_mesh(pv.Sphere(radius=.002, center=attempt["endpoint"]),
+            name="collision_endpoint", color=color, lighting=False, pickable=False, reset_camera=False, render=False)
         self.plotter.render()
 
     def _target_frames(self, key, points, z_dirs):

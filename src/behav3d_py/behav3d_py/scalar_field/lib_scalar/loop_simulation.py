@@ -215,6 +215,7 @@ def generate_step_candidates(
     field_bead_widths: np.ndarray | None = None,
     bead_overlap_mm: float = 0.0,
     contour_sample_spacing_mm: float = 3.0,
+    diagnostics: dict | None = None,
 ) -> CandidateStage:
     """Generate current-step print points.
 
@@ -232,6 +233,7 @@ def generate_step_candidates(
     if mode_norm == "geodesic":
         pool = generate_print_points(
             polyline_points=contour.offset_points,
+            diagnostics=diagnostics,
             polyline_lines=contour.offset_lines,
             field_vertices_world=field_vertices_world,
             field_scalar=heat_norm,
@@ -261,6 +263,7 @@ def generate_step_candidates(
     if mode_norm == "z_lift":
         pool = generate_print_points(
             polyline_points=samples.points,
+            diagnostics=diagnostics,
             polyline_lines=samples.lines,
             merge_tol=1e-10,
             field_vertices_world=field_vertices_world,
@@ -289,6 +292,7 @@ def generate_step_candidates(
     if mode_norm in ("gradient_lift", "gradient_walk"):
         pool = generate_print_points(
             polyline_points=samples.points,
+            diagnostics=diagnostics,
             polyline_lines=samples.lines,
             merge_tol=1e-10,
             field_vertices_world=field_vertices_world,

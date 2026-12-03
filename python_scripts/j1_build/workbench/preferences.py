@@ -21,6 +21,10 @@ def options_from_dict(cls, values):
     if not isinstance(values, dict):
         raise ValueError("Settings must be a JSON object")
     values = dict(values)
+    if cls is Parameters and "separation_mm" in values:
+        legacy = values.pop("separation_mm")
+        values.setdefault("source_separation_mm", legacy)
+        values.setdefault("endpoint_separation_mm", legacy)
     if cls is DisplayOptions and "layers" in values:
         layers = dict(values["layers"])
         if "orientation_seeds" in layers:

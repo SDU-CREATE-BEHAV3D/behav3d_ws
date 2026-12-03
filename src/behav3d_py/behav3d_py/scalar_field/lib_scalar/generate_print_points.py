@@ -342,6 +342,7 @@ def generate_print_points(
     bead_overlap: float = 0.0,
     candidate_validator: CandidateValidator | None = None,
     validator_rejection_radius: float = 0.0,
+    diagnostics: dict | None = None,
 ) -> PrintPointSet:
     """Select print points and optionally post-process candidate locations.
 
@@ -371,6 +372,8 @@ def generate_print_points(
         and re-projected to the field surface.
     """
     k = int(count)
+    if diagnostics is not None:
+        diagnostics.update(requested=k, eligible_sources=0, selected_sources=0, generated=0, walk_rejected=0)
     if k < 0:
         raise ValueError(f"count must be >= 0, got {count}")
     spacing = max(0.0, float(min_spacing))
@@ -480,6 +483,8 @@ def generate_print_points(
     adj = _build_adjacency(unique_points, unique_lines)
 
     valid = unique_valid.copy()
+    if diagnostics is not None:
+        diagnostics["eligible_sources"] = int(np.count_nonzero(unique_valid))
     selected: list[int] = []
     rejected_by_validator = 0
 
@@ -560,6 +565,8 @@ def generate_print_points(
                 valid[int(idx)] = False
 
     selected_arr = np.asarray(selected, dtype=np.int32)
+    if diagnostics is not None:
+        diagnostics["selected_sources"] = len(selected)
     source_points = unique_points[selected_arr].copy()
     out_points = source_points.copy()
     surface_points = source_points.copy()
@@ -606,6 +613,8 @@ def generate_print_points(
         out_points = agent_result.points
         surface_points = out_points.copy()
 
+    if diagnostics is not None:
+        diagnostics.update(generated=len(out_points), walk_rejected=len(selected) - len(out_points))
     return PrintPointSet(
         points=out_points,
         scalar_values=scalar_vals[selected_arr],

@@ -21,7 +21,7 @@ from workbench.state import save_state, load_state, file_hash
 from workbench.preferences import save_defaults, load_defaults, options_from_dict
 
 PARAMETERS = replace(Parameters(), width_mode="fixed", width_mm=42, height_mm=20, count=3,
-                     separation_mm=38, source_spacing_mm=3, clearance_mm=0)
+                     source_separation_mm=38, endpoint_separation_mm=38, source_spacing_mm=3, clearance_mm=0)
 VIEW = dict(display=asdict(DisplayOptions()), camera=dict(position=(1, -2, 1), focal_point=(0, 0, 0),
     up=(0, 0, 1), parallel_scale=0.4, parallel_projection=True, view_angle=30))
 

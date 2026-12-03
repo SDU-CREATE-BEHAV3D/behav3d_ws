@@ -84,7 +84,7 @@ class WidthFieldTests(unittest.TestCase):
         self.assertEqual(s.revision, 0)
 
     def test_matches_the_existing_field_mode_cli(self):
-        p = replace(self.parameters, separation_mm=16, height_mm=20, count=7,
+        p = replace(self.parameters, source_separation_mm=16, endpoint_separation_mm=16, height_mm=20, count=7,
                     walk_distance_mm=12, walk_step_mm=1, walk_max_steps=32,
                     walk_start_fraction=0.25, mode="gradient_lift", tangent_sign=1,
                     clamp_to_cone=False, cone_deg=45, normal_continuity=True,

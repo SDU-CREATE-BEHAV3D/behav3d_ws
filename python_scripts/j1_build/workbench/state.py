@@ -46,8 +46,21 @@ def save_state(session, destination, parameters, view):
         assets["current_width"] = asset(width_path)
     elif parameters.width_mode == "field":
         raise FileNotFoundError(f"Width field not found: {width_path}")
+    if parameters.collision_enabled:
+        from .tool_geometry import ToolGeometry, resolve_xacro
+        xacro = resolve_xacro(session.data_root, parameters.collision_xacro_path)
+        override = Path(parameters.collision_mesh_path).expanduser() if parameters.collision_mesh_path else None
+        if override is not None and not override.is_absolute():
+            override = session.data_root / override
+        tool = ToolGeometry.load(xacro, override)
+        assets["collision_xacro"] = asset(tool.xacro_path)
+        assets["collision_mesh"] = asset(tool.mesh_path)
     history_inputs = {}
     for record in session.history:
+        for key in ("xacro_snapshot", "mesh_snapshot"):
+            relative = record.get("inputs", {}).get("collision", {}).get(key)
+            if relative:
+                history_inputs[relative] = asset(session.output / relative)
         orientation_snapshot = record.get("inputs", {}).get("orientation", {}).get("snapshot")
         if orientation_snapshot:
             history_inputs[orientation_snapshot] = asset(session.output / orientation_snapshot)
@@ -187,6 +200,9 @@ def load_state(source, paths):
             s.current_scan = s.base + dds_surface_to_open3d_mesh(s.surface)
         parameters = options_from_dict(Parameters, metadata["parameters"])
         parameters = replace(parameters, width_field_path=str(s.output / assets["current_width"]) if "current_width" in assets else "")
+        if "collision_xacro" in assets:
+            parameters = replace(parameters, collision_xacro_path=str(s.output / assets["collision_xacro"]),
+                                 collision_mesh_path=str(s.output / assets["collision_mesh"]))
         parameters.validate()
         session_meta = json.loads((s.output / "session.json").read_text())
         session_meta.update(field=str(s.fixed_field_path), scan=str(s.scan_path), restored_from=str(Path(source).resolve()),

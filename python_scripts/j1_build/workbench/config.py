@@ -23,7 +23,8 @@ class Parameters:
     orientation_auto_update: bool = False
     source_spacing_mm: float = 3.0
     count: int = 7
-    separation_mm: float = 38.0
+    source_separation_mm: float = 38.0
+    endpoint_separation_mm: float = 38.0
     width_mm: float = 42.0
     width_mode: str = "fixed"
     width_field_path: str = ""
@@ -42,6 +43,14 @@ class Parameters:
     clearance_mm: float = 0.0
     deposit_mode: str = "line"
     line_fraction: float = 0.22
+    collision_enabled: bool = False
+    collision_xacro_path: str = ""
+    collision_mesh_path: str = ""
+    collision_clearance_mm: float = 2.0
+    collision_angle_step_deg: float = 5.0
+    collision_max_angle_deg: float = 30.0
+    collision_retry_neighbors: bool = False
+    collision_neighbors_per_side: int = 2
 
     def validate(self):
         if self.mode not in {"z_lift", "gradient_lift", "gradient_walk", "contour_tangent_lift", "contour_heat_lift"}:
@@ -63,7 +72,8 @@ class Parameters:
         for name in ("source_spacing_mm", "width_mm", "height_mm", "walk_step_mm"):
             if getattr(self, name) <= 0:
                 raise ValueError(f"{name} must be > 0")
-        if self.count < 1 or self.walk_max_steps < 1 or self.separation_mm < 0 or self.walk_distance_mm < 0:
+        if (self.count < 1 or self.walk_max_steps < 1 or self.source_separation_mm < 0
+                or self.endpoint_separation_mm < 0 or self.walk_distance_mm < 0):
             raise ValueError("Invalid count, walk length or spacing")
         if not 0 <= self.line_fraction <= 1 or not 0 <= self.walk_start_fraction <= 1:
             raise ValueError("Fractions must be between 0 and 1")
@@ -71,6 +81,12 @@ class Parameters:
             raise ValueError("Invalid cone or deposit mode")
         if self.tangent_sign not in {-1.0, 1.0}:
             raise ValueError("Tangent sign must be -1 or +1")
+        if (self.collision_clearance_mm < 0
+                or not 0 < self.collision_angle_step_deg <= 90
+                or not 0 <= self.collision_max_angle_deg <= 90):
+            raise ValueError("Invalid collision clearance or angular search limits")
+        if not 1 <= self.collision_neighbors_per_side <= 100 or int(self.collision_neighbors_per_side) != self.collision_neighbors_per_side:
+            raise ValueError("Neighbor count must be an integer between 1 and 100 per side")
 
 
 @dataclass(frozen=True)
@@ -113,6 +129,7 @@ class DisplayOptions:
     surface_specular_power: float = 28.0
     phantom_color: str = "#9ec9e5"
     phantom_opacity: float = 0.80
+    collision_debug_opacity: float = 0.20
     bead_material: str = "Warm white"
     goal_edge_opacity: float = 0.1
     bead_edge_opacity: float = 0.02
@@ -126,6 +143,7 @@ class DisplayOptions:
         "phantom": True, "sources": True, "candidates": True,
         "paths": True, "last": True, "offset": False, "axes": False,
         "domain": False,
+        "collision_debug": False,
         "target_history": True, "target_preview": True,
         "target_imported": True,
         "orientation_vectors": True, "orientation_samples": True, "orientation_tangents": False,
