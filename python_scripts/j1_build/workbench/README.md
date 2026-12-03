@@ -1,5 +1,7 @@
 # J1 Desktop Workbench
 
+For a fresh machine, follow [the short installation guide](INSTALL.md).
+
 A persistent simulation session using PyVista/VTK, PyVistaQt, PySide6 and DDS
 visualization helpers. Uses the existing `behav3d` environment; no ROS or web
 server is required. Optional collision checking uses `python-fcl` and `pycollada`,
