@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import time
 from pathlib import Path
+from threading import Event
 from typing import Any, Callable, Optional, Sequence
 
 import numpy as np
@@ -10,6 +11,8 @@ import rclpy
 from behav3d_utils import pose_from_xyz_and_z_axis
 from behav3d_utils import target_builder as tb
 from geometry_msgs.msg import PoseStamped
+from moveit_msgs.msg import MoveItErrorCodes
+from moveit_msgs.srv import GetPositionFK
 from rclpy.parameter import Parameter
 from rclpy.parameter_client import AsyncParameterClient
 
@@ -29,6 +32,39 @@ class ScanSession(ControlAwareSession):
     plan -> exec -> settle/input -> capture for all scan types.
     """
 
+    def home_eef_pose(
+        self, *, eef_link: str, frame_id: str, timeout_s: Optional[float] = None
+    ) -> PoseStamped:
+        """Use the joints commanded by home to resolve the scan link in the scan frame."""
+        home = self.motion.build_home_trajectory(duration_s=0.0)
+        request = GetPositionFK.Request()
+        request.header.frame_id = frame_id
+        request.fk_link_names = [eef_link]
+        request.robot_state.joint_state.name = home.joint_names
+        request.robot_state.joint_state.position = home.points[0].positions
+
+        timeout = 5.0 if timeout_s is None else float(timeout_s)
+        client = self.node.create_client(GetPositionFK, "/compute_fk")
+        try:
+            if not client.wait_for_service(timeout_sec=timeout):
+                raise RuntimeError("MoveIt /compute_fk is unavailable for scan home orientation.")
+            finished = Event()
+            future = client.call_async(request)
+            future.add_done_callback(lambda _: finished.set())
+            if not future.done() and not finished.wait(timeout):
+                raise TimeoutError("MoveIt /compute_fk timed out for scan home orientation.")
+            response = future.result()
+        finally:
+            self.node.destroy_client(client)
+
+        if response.error_code.val != MoveItErrorCodes.SUCCESS or not response.pose_stamped:
+            raise RuntimeError(f"MoveIt could not resolve the scan home pose (code {response.error_code.val}).")
+        pose = response.pose_stamped[0]
+        q = pose.pose.orientation
+        if pose.header.frame_id != frame_id or not np.isclose(np.linalg.norm((q.x, q.y, q.z, q.w)), 1.0):
+            raise RuntimeError(f"Invalid scan home orientation for {eef_link} in {frame_id}.")
+        return pose
+
     def run_scan_targets(
         self,
         *,
@@ -47,6 +83,7 @@ class ScanSession(ControlAwareSession):
         depth: bool = True,
         ir: bool = True,
         pose: bool = True,
+        approach_orientation_pose: Optional[PoseStamped] = None,
         publish_markers: bool = True,
         axis_length: float = 0.05,
         axis_radius: float = 0.003,
@@ -65,6 +102,17 @@ class ScanSession(ControlAwareSession):
                 "captures_ok": 0,
                 "failed_targets": [],
             }
+
+        scan_steps = list(enumerate(target_list))
+        if approach_orientation_pose is not None:
+            first = target_list[0]
+            if approach_orientation_pose.header.frame_id != first.header.frame_id:
+                raise ValueError("Scan approach orientation must be in the first target's frame.")
+            p = first.pose.position
+            approach = tb.set_target_origin(approach_orientation_pose, p.x, p.y, p.z)
+            # A grid using home orientation already has the approach as its first capture pose.
+            if not np.allclose(tb.to_iso(approach)[:3, :3], tb.to_iso(first)[:3, :3]):
+                scan_steps.insert(0, (-1, approach))
 
         if do_home:
             self.run_sync(self.motion.home(enqueue=False), timeout_s=timeout_s)
@@ -105,7 +153,10 @@ class ScanSession(ControlAwareSession):
         fatal_capture_error = ""
 
         try:
-            for i, ps in enumerate(target_list):
+            for step, (i, ps) in enumerate(scan_steps):
+                is_scan_approach = step == 0 and approach_orientation_pose is not None
+                if is_scan_approach:
+                    log.info("[scan_session] Approaching the first scan position with home orientation.")
                 try:
                     plan_res = self.run_sync(
                         self.motion.plan(
@@ -118,33 +169,35 @@ class ScanSession(ControlAwareSession):
                         timeout_s=timeout_s,
                     )
                 except TimeoutError:
-                    failed_targets.append({"index": i, "stage": "plan", "error": "timeout"})
-                    log.warn(f"[scan_session] Plan timed out at target {i}.")
-                    continue
+                    plan_res = {"ok": False, "error": "timeout"}
 
                 if not plan_res.get("ok", False):
                     err = str(plan_res.get("error", "unknown"))
+                    if is_scan_approach:
+                        raise RuntimeError(f"Scan approach planning failed: {err}")
                     failed_targets.append({"index": i, "stage": "plan", "error": err})
                     log.warn(f"[scan_session] Plan failed at target {i}: {err}")
                     continue
-                plan_ok += 1
+                plan_ok += int(i >= 0)
 
                 if debug:
-                    if prompt:
+                    if prompt and i >= 0:
                         self.run_sync(self.util.input(prompt=prompt, enqueue=False), timeout_s=None)
                     continue
 
                 try:
                     exec_res = self.run_sync(self.motion.exec(enqueue=False), timeout_s=timeout_s)
                 except TimeoutError:
-                    failed_targets.append({"index": i, "stage": "exec", "error": "timeout"})
-                    log.warn(f"[scan_session] Exec timed out at target {i}.")
-                    continue
+                    exec_res = {"ok": False, "error": "timeout"}
 
                 if not exec_res.get("ok", False):
                     err = str(exec_res.get("error", "unknown"))
+                    if is_scan_approach:
+                        raise RuntimeError(f"Scan approach execution failed: {err}")
                     failed_targets.append({"index": i, "stage": "exec", "error": err})
                     log.warn(f"[scan_session] Exec failed at target {i}: {err}")
+                    continue
+                if i < 0:  # The approach alone is not a capture target.
                     continue
                 exec_ok += 1
 

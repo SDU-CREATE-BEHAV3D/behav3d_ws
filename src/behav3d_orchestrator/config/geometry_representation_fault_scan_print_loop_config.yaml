@@ -38,7 +38,7 @@ geometry_representation_fault_scan_print_loop:
     half_arc_center_dy: 0.0
     half_arc_center_dz: 1.0
     # Constrain optical Z toward the line and choose X/Y automatically from
-    # the current camera orientation, avoiding an explicit wrist-roll target.
+    # the camera orientation at home, avoiding an explicit wrist-roll target.
     half_orientation_mode: look_at_current_roll
     half_roll_deg: 0.0
     half_row_major: false
@@ -77,6 +77,7 @@ geometry_representation_fault_scan_print_loop:
     grid_nx: 3
     grid_ny: 3
     grid_row_major: false
+    # Use the camera orientation at home for the entire grid.
     grid_use_tf_orientation: true
     # Preserve the original field-to-execution frame convention.
     field_center_sign_x: -1.0

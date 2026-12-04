@@ -48,7 +48,7 @@ class GeometryFaultLoopTests(unittest.TestCase):
                    print_mode="segments" if segments else "dots", extrusion_steps_per_mm3=2,
                    # Compare fault behavior with identical candidate settings,
                    # independent of the operator's normal/fault campaign configs.
-                   candidate_beads_per_step=2, candidate_bead_separation_mm=35,
+                   candidate_mode="gradient_lift", candidate_beads_per_step=2, candidate_bead_separation_mm=35,
                    candidate_bead_height_mm=20, oriented_base_to_world_yaw_deg=0,
                    segment_steps_per_second=60, post_segment_retract_steps=20,
                    post_dot_retract_steps=20, dot_dwell_s=0)

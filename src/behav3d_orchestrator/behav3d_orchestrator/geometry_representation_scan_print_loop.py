@@ -21,6 +21,7 @@ from behav3d_orchestrator.src.print_session import PrintSession
 from behav3d_orchestrator.src.remote_parameters import set_remote_parameters
 from behav3d_orchestrator.src.scan_session import ScanSession
 from behav3d_utils.config_snapshot import snapshot_cycle_config
+from behav3d_utils.target_builder import set_target_origin
 from geometry_msgs.msg import PoseStamped
 from rclpy.node import Node
 from behav3d_orchestrator.src.insertion_session import InsertionTrackingMixin
@@ -160,10 +161,12 @@ class GeometryRepresentationScanPrintLoopNode(InsertionTrackingMixin, Node):
         try:
             self._configure_print_execution(rt, runtime_config_path)
             if rt.home_before_scan:
-                self.session.run_sync(
+                home = self.session.run_sync(
                     self.session.motion.home(enqueue=False),
                     timeout_s=rt.timeout_s,
                 )
+                if not home.get("ok", False):
+                    raise RuntimeError(f"Initial home move failed: {home.get('error', 'unknown')}")
                 if not self._wait_if_control_paused("after home_before_scan"):
                     return
 
@@ -968,14 +971,21 @@ class GeometryRepresentationScanPrintLoopNode(InsertionTrackingMixin, Node):
         settle_s: float,
     ) -> List[PoseStamped]:
         scan_type_norm = str(scan_type or "grid_sweep").strip().lower()
+        frame_id = str(frame_id or "world")
+        home_pose = self.scan_session.home_eef_pose(
+            eef_link=SCAN_EEF_LINK, frame_id=frame_id, timeout_s=timeout_s,
+        )
         common = self._scan_common_kwargs(
             timeout_s=timeout_s,
             vel_scale=vel_scale,
             accel_scale=accel_scale,
             settle_s=settle_s,
         )
+        common["approach_orientation_pose"] = home_pose
 
         if scan_type_norm in ("grid", "grid_sweep"):
+            if target is None and use_tf_orientation:
+                target = set_target_origin(home_pose, center_x, center_y, center_z)
             res = self.scan_session.run_grid_scan(
                 target=target,
                 capture_folder=capture_folder,
@@ -988,23 +998,11 @@ class GeometryRepresentationScanPrintLoopNode(InsertionTrackingMixin, Node):
                 nx=int(nx),
                 ny=int(ny),
                 row_major=bool(row_major),
-                frame_id=str(frame_id or "world"),
+                frame_id=frame_id,
                 use_tf_orientation=bool(use_tf_orientation),
                 **common,
             )
         elif scan_type_norm in ("half_cylinder", "half-cylinder", "half"):
-            orientation_mode = self._cfg_str(cfg, "half_orientation_mode")
-            orientation_pose = None
-            if orientation_mode.strip().lower() in (
-                "fixed",
-                "current",
-                "current_eef",
-                "look_at_current_roll",
-                "look_at_keep_roll",
-                "look_at_min_roll",
-            ):
-                orientation_pose = self._current_eef_pose(cfg=cfg, frame_id=frame_id, timeout_s=timeout_s)
-
             axis_start_xyz = None
             axis_end_xyz = None
             n_axis = None
@@ -1032,10 +1030,10 @@ class GeometryRepresentationScanPrintLoopNode(InsertionTrackingMixin, Node):
                 angle_max_deg=self._cfg_float(cfg, "half_angle_max_deg"),
                 n_angle=self._cfg_int(cfg, "half_n_angle"),
                 n_height=self._cfg_int(cfg, "half_n_height"),
-                frame_id=str(frame_id or "world"),
+                frame_id=frame_id,
                 row_major=self._cfg_bool(cfg, "half_row_major"),
-                orientation_mode=orientation_mode,
-                orientation_pose=orientation_pose,
+                orientation_mode=self._cfg_str(cfg, "half_orientation_mode"),
+                orientation_pose=home_pose,
                 axis_start_xyz=axis_start_xyz,
                 axis_end_xyz=axis_end_xyz,
                 n_axis=n_axis,
@@ -1056,18 +1054,6 @@ class GeometryRepresentationScanPrintLoopNode(InsertionTrackingMixin, Node):
         ):
             if not self._cfg_bool(cfg, "half_use_line_axis"):
                 raise ValueError("half_cylinder_side_caps requires half_use_line_axis=true")
-            orientation_mode = self._cfg_str(cfg, "half_orientation_mode")
-            orientation_pose = None
-            if orientation_mode.strip().lower() in (
-                "fixed",
-                "current",
-                "current_eef",
-                "look_at_current_roll",
-                "look_at_keep_roll",
-                "look_at_min_roll",
-            ):
-                orientation_pose = self._current_eef_pose(cfg=cfg, frame_id=frame_id, timeout_s=timeout_s)
-
             endcap_radius = self._cfg_float(cfg, "endcap_radius")
             endcap_n_angle = self._cfg_int(cfg, "endcap_n_angle")
             res = self.scan_session.run_half_cylinder_side_caps_scan(
@@ -1087,10 +1073,10 @@ class GeometryRepresentationScanPrintLoopNode(InsertionTrackingMixin, Node):
                 angle_max_deg=self._cfg_float(cfg, "half_angle_max_deg"),
                 n_angle=self._cfg_int(cfg, "half_n_angle"),
                 n_axis=self._cfg_int(cfg, "half_n_axis"),
-                frame_id=str(frame_id or "world"),
+                frame_id=frame_id,
                 row_major=self._cfg_bool(cfg, "half_row_major"),
-                orientation_mode=orientation_mode,
-                orientation_pose=orientation_pose,
+                orientation_mode=self._cfg_str(cfg, "half_orientation_mode"),
+                orientation_pose=home_pose,
                 arc_center_direction=(
                     self._cfg_float(cfg, "half_arc_center_dx"),
                     self._cfg_float(cfg, "half_arc_center_dy"),
@@ -1237,21 +1223,6 @@ class GeometryRepresentationScanPrintLoopNode(InsertionTrackingMixin, Node):
         elif self._insertion_tracker is not None:
             self._insertion_tracker.forget_baseline()
         return mesh_path, str(rec.get("rgb_ply_path", "")).strip()
-
-    def _current_eef_pose(self, *, cfg: Dict[str, Any], frame_id: str, timeout_s: Optional[float]):
-        res = self.scan_session.run_sync(
-            self.scan_session.camera.get_pose(
-                eef=SCAN_EEF_LINK,
-                base_frame=str(frame_id or "world"),
-                use_tf=True,
-                enqueue=False,
-            ),
-            timeout_s=timeout_s,
-        )
-        if res.get("ok", False) and "pose" in res:
-            return res["pose"]
-        self.get_logger().warn("[geometry_representation_scan_print_loop] Current EEF pose unavailable for scan orientation.")
-        return None
 
     def _set_fields_node_candidate_params(self, rt: SimpleNamespace) -> None:
         params = [
