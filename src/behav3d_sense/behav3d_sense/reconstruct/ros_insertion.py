@@ -15,6 +15,7 @@ from .insertion_geometry import InsertionConfig
 
 
 EVENT_TOPIC = "/behav3d/insertion/events"
+STATE_TOPIC = "/behav3d/insertion/state"
 
 
 def live_insertion_config() -> InsertionConfig:
@@ -23,7 +24,7 @@ def live_insertion_config() -> InsertionConfig:
 
 
 class ROSInsertionTracker(InsertionTracker):
-    """Emit one event after the insert and clay records have been written."""
+    """Publish the state of every reconstruction and an event on each insertion."""
 
     def __init__(self, node: Node, *, config: InsertionConfig | None = None):
         super().__init__(
@@ -38,6 +39,15 @@ class ROSInsertionTracker(InsertionTracker):
                 depth=10,
                 reliability=ReliabilityPolicy.RELIABLE,
                 durability=DurabilityPolicy.VOLATILE,
+            ),
+        )
+        self.state_publisher = node.create_publisher(
+            String,
+            STATE_TOPIC,
+            QoSProfile(
+                depth=1,
+                reliability=ReliabilityPolicy.RELIABLE,
+                durability=DurabilityPolicy.TRANSIENT_LOCAL,
             ),
         )
 
@@ -57,11 +67,23 @@ class ROSInsertionTracker(InsertionTracker):
             frame_id=frame_id,
             output_dir=output_dir,
         )
+        output = (
+            Path(output_dir).resolve() if output_dir is not None
+            else Path(mesh_path).resolve().parent / "insertion"
+        )
+        active_mesh = record["active_insert_mesh"]
+        state = {
+            "schema": "behav3d.insertion_state.v1",
+            "orientation_update_active": record["orientation_update_active"],
+            "active_insert_ids": record["active_insert_ids"],
+            "active_insert_mesh": str(output / active_mesh) if active_mesh else None,
+            "scan_mesh": record["scan_mesh"],
+            "report_path": str(output / "insertion.json"),
+            "frame_id": record["frame_id"],
+            "coordinate_units": record["coordinate_units"],
+        }
+        self.state_publisher.publish(String(data=json.dumps(state, allow_nan=False)))
         if record["insertion_detected"]:
-            output = (
-                Path(output_dir).resolve() if output_dir is not None
-                else Path(mesh_path).resolve().parent / "insertion"
-            )
             event = {
                 "schema": "behav3d.insertion_event.v1",
                 "status": record["status"],

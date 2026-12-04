@@ -66,7 +66,12 @@ class ReplayInsertionTests(unittest.TestCase):
                     status = "deposition_unknown"
                 else:
                     status = "no_insertion"
-                return {"status": status, "insertion_detected": False}
+                return {
+                    "status": status,
+                    "insertion_detected": False,
+                    "orientation_update_active": False,
+                    "active_insert_ids": [],
+                }
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

@@ -27,6 +27,8 @@ class InsertionConfig:
     expected_radius_m: float = 0.035
     table_clearance_m: float = 0.005
     min_cluster_area_m2: float = 0.0
+    front_band_m: float = 0.020
+    cover_fraction: float = 0.85
 
     def __post_init__(self):
         distances = (
@@ -36,6 +38,7 @@ class InsertionConfig:
             self.min_cluster_span_m,
             self.tracking_distance_m,
             self.expected_radius_m,
+            self.front_band_m,
         )
         if not all(np.isfinite(value) and value > 0.0 for value in distances):
             raise ValueError("Insertion distances must be finite and positive.")
@@ -47,6 +50,8 @@ class InsertionConfig:
             raise ValueError("min_cluster_voxels must be a positive integer.")
         if self.cluster_radius_m < self.voxel_size_m:
             raise ValueError("cluster_radius_m must be at least one voxel wide.")
+        if not 0.0 < self.cover_fraction <= 1.0:
+            raise ValueError("cover_fraction must be in (0, 1].")
 
 
 @dataclass(frozen=True)
@@ -54,6 +59,7 @@ class InsertionSegmentation:
     insert_faces: np.ndarray
     new_faces: np.ndarray
     component_count: int
+    new_face_groups: tuple[np.ndarray, ...] = ()
 
 
 def _surface_distances(points, mesh):
@@ -102,7 +108,7 @@ def table_foreground_mask(mesh, table_plane, clearance_m) -> np.ndarray:
 def _coherent_change(points, config, face_areas_m2):
     """Group changed faces by proximity of occupied voxel centres."""
     if len(points) < config.min_cluster_voxels:
-        return np.zeros(len(points), dtype=bool), 0
+        return ()
 
     keys, inverse = np.unique(
         np.floor(points / config.voxel_size_m).astype(np.int64),
@@ -110,7 +116,7 @@ def _coherent_change(points, config, face_areas_m2):
         return_inverse=True,
     )
     if len(keys) < config.min_cluster_voxels:
-        return np.zeros(len(points), dtype=bool), 0
+        return ()
 
     centres = (keys + 0.5) * config.voxel_size_m
     pairs = cKDTree(centres).query_pairs(config.cluster_radius_m, output_type="ndarray")
@@ -131,7 +137,7 @@ def _coherent_change(points, config, face_areas_m2):
     if face_areas_m2 is not None:
         areas = np.bincount(face_labels, weights=face_areas_m2, minlength=component_count)
         accepted &= areas >= config.min_cluster_area_m2
-    return accepted[face_labels], int(np.count_nonzero(accepted))
+    return tuple(np.flatnonzero(face_labels == label) for label in np.flatnonzero(accepted))
 
 
 def segment_insertions(
@@ -197,6 +203,7 @@ def segment_insertions(
         faces = vertices[triangles[changed]]
         normals = np.cross(faces[:, 1] - faces[:, 0], faces[:, 2] - faces[:, 0])
         areas = 0.5 * np.linalg.norm(normals, axis=1)
-    coherent, component_count = _coherent_change(centres[changed], config, areas)
-    new_faces[changed[coherent]] = True
-    return InsertionSegmentation(tracked_faces | new_faces, new_faces, component_count)
+    groups = tuple(changed[group] for group in _coherent_change(centres[changed], config, areas))
+    for group in groups:
+        new_faces[group] = True
+    return InsertionSegmentation(tracked_faces | new_faces, new_faces, len(groups), groups)

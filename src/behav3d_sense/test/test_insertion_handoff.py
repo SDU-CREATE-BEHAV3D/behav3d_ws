@@ -142,7 +142,7 @@ def _table_plane(scan, offset=0.0):
     (scan.parent / "table_plane.json").write_text(json.dumps({"plane_model": [0, 0, 1, offset]}))
 
 
-def test_trimmed_tracker_writes_meshes_only_on_events(tmp_path):
+def test_trimmed_tracker_writes_split_meshes_on_events_and_active_geometry_each_cycle(tmp_path):
     wall = _surface((0.20, 0.05, 0.08), (0.0, 0.0, 0.0))
     table = _surface((0.50, 0.30, 0.002), (-0.05, -0.10, -0.002))
     lintel = _surface((0.12, 0.04, 0.03), (0.20, 0.0, 0.06))
@@ -171,7 +171,53 @@ def test_trimmed_tracker_writes_meshes_only_on_events(tmp_path):
     assert repeat["status"] == "no_insertion"
     assert repeat["clay_mesh"] is None and repeat["insert_mesh"] is None
     assert repeat["last_insert_report"] == str(tmp_path / "after/insertion.json")
-    assert list((tmp_path / "repeat").iterdir()) == [tmp_path / "repeat/insertion.json"]
+    assert repeat["orientation_update_active"]
+    assert repeat["active_insert_mesh"] == "active_insert.ply"
+    assert {file.name for file in (tmp_path / "repeat").iterdir()} == {
+        "active_insert.ply", "insertion.json",
+    }
+
+
+def test_front_clears_after_overprinting_and_stays_clear_when_white_side_reappears(tmp_path):
+    wall = _surface((0.20, 0.05, 0.08), (0.0, 0.0, 0.0))
+    frame = _surface((0.12, 0.04, 0.03), (0.22, 0.0, 0.06))
+    faces = np.asarray(frame.vertices)[np.asarray(frame.triangles)]
+    side_faces = np.all(np.isclose(faces[:, :, 0], 0.34), axis=1)
+    white_side = o3d.geometry.TriangleMesh(frame)
+    white_side.remove_triangles_by_mask(~side_faces)
+    white_side.remove_unreferenced_vertices()
+    white_side.paint_uniform_color([0.95, 0.95, 0.95])
+    frame.remove_triangles_by_mask(side_faces)
+    frame.remove_unreferenced_vertices()
+    clay_colour = [0.6, 0.4, 0.2]
+    wall.paint_uniform_color(clay_colour)
+    frame.paint_uniform_color(clay_colour)
+    partial = _surface((0.04, 0.04, 0.015), (0.22, 0.0, 0.09)).paint_uniform_color(clay_colour)
+    cover = _surface((0.12, 0.04, 0.015), (0.22, 0.0, 0.09)).paint_uniform_color(clay_colour)
+    other_frame = _surface((0.12, 0.04, 0.03), (0.22, 0.12, 0.06)).paint_uniform_color(clay_colour)
+    no_print = np.empty((0, 2, 3))
+    deposit = np.array([[[0.22, 0.02, 0.09], [0.34, 0.02, 0.09]]])
+    tracker = InsertionTracker(event_meshes_only=True)
+    observations = (
+        (wall, no_print, [], False),
+        (wall + frame, no_print, [1], True),
+        (wall, no_print, [1], False),
+        (wall + frame + partial, deposit, [1], False),
+        (wall + cover, deposit, [], False),
+        (wall + cover + white_side, no_print, [], False),
+        (wall + cover + white_side + other_frame, no_print, [2], True),
+    )
+    for cycle, (mesh, paths, active_ids, event) in enumerate(observations):
+        destination = tmp_path / f"result-{cycle}"
+        report = tracker.observe(
+            _write(tmp_path / f"scan-{cycle}.ply", mesh),
+            expected_segments_m=paths,
+            output_dir=destination,
+        )
+        assert report["active_insert_ids"] == active_ids
+        assert report["orientation_update_active"] is bool(active_ids)
+        assert report["insertion_detected"] is event
+        assert (destination / "active_insert.ply").exists() is bool(active_ids)
 
 
 def test_trimmed_tracker_requests_table_before_establishing_baseline(tmp_path):

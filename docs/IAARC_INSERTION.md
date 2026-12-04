@@ -33,12 +33,27 @@ triangle components before export. The reconstruction service returns
 those vertex colours. An accumulated insert that mixes coloured and legacy
 uncoloured surfaces uses neutral grey for the legacy vertices.
 
-Other cycles write a status record only. `last_insert_report` points to the most
-recent event in the run. `baseline`, `deposition_unknown`, and `table_unknown`
-identify insufficient comparison evidence. The full TSDF scene continues to
-feed target generation and the existing RViz display. The world mesh marker
-renders the combined triangle surface with its measured vertex colours.
-The insertion event makes the two separate PLY files available by path.
+### Flag for the next deposition batch
+
+`/behav3d/insertion/state` publishes after **each** completed reconstruction.
+The same state is recorded in that cycle's `insertion/insertion.json` before
+planning the next batch. Use `orientation_update_active` for the orientation
+field. Pair it with `scan_mesh` from the same cycle and
+`active_insert_mesh` for the currently active components. The event topic
+continues to identify a newly registered insertion.
+
+A registered component stays active through partial coverage and missing
+views. The tracker samples the upper 20 mm of its measured geometry in the
+robot's vertical direction. It clears the component on the first scan with
+measured clay at least 7 mm above 85% of those vertical sample positions.
+This threshold is evidence from the visible reconstruction. Components
+with too little upper surface to sample stay active. Later fragments within
+the registered component's bounds are associated with that component, even
+after it clears. A separate component can activate independently.
+
+`last_insert_report` points to the most recent event. The full TSDF scene
+continues to feed target generation and RViz, where the world mesh marker
+renders the combined surface with its measured vertex colours.
 
 ## Validate an archived run through ROS 2
 

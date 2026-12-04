@@ -182,6 +182,8 @@ def _record(folder: Path, mesh: Path, result: dict, **metadata) -> dict:
         "report_path": f"{folder.name}/insertion.json",
         "status": result["status"],
         "insertion_detected": result["insertion_detected"],
+        "orientation_update_active": result["orientation_update_active"],
+        "active_insert_ids": result["active_insert_ids"],
         **metadata,
     }
 

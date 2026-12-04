@@ -12,6 +12,7 @@ import numpy as np
 import open3d as o3d
 
 from .insertion_geometry import InsertionConfig, segment_insertions, table_foreground_mask
+from .insertion_front import InsertionFront, observe_front_coverage
 
 
 def expected_deposition_radius_m(
@@ -83,6 +84,7 @@ def _write_scene(
     report: dict,
     clay: o3d.geometry.TriangleMesh | None,
     inserts: o3d.geometry.TriangleMesh | None,
+    active_insert: o3d.geometry.TriangleMesh | None,
 ) -> None:
     """Publish a complete scan record in one rename on the capture filesystem."""
     output_dir.parent.mkdir(parents=True, exist_ok=True)
@@ -92,6 +94,7 @@ def _write_scene(
         for key, name, mesh in (
             ("clay_mesh", "clay.ply", clay),
             ("insert_mesh", "insert.ply", inserts),
+            ("active_insert_mesh", "active_insert.ply", active_insert),
         ):
             report[key] = None
             if mesh is None:
@@ -121,6 +124,7 @@ class InsertionTracker:
         self._previous_mesh: o3d.geometry.TriangleMesh | None = None
         self._previous_path: Path | None = None
         self._insert_mesh: o3d.geometry.TriangleMesh | None = None
+        self._fronts: tuple[InsertionFront, ...] = ()
         self._frame_id: str | None = None
         self._table_plane: np.ndarray | None = None
         self._table_plane_source: Path | None = None
@@ -139,6 +143,7 @@ class InsertionTracker:
         mesh = _read_mesh(path)
         if frame_id != self._frame_id:
             self._insert_mesh = None
+            self._fronts = ()
             self._table_plane = None
             self._table_plane_source = None
             self._last_event_report = None
@@ -191,7 +196,24 @@ class InsertionTracker:
             config=self.config,
         )
 
-        new_insert = _face_subset(mesh, result.new_faces)
+        prior_fronts = self._fronts if same_frame else ()
+        fronts = list(prior_fronts)
+        new_faces = np.zeros_like(result.new_faces)
+        new_component_count = 0
+        triangles = np.asarray(mesh.triangles)
+        vertices = np.asarray(mesh.vertices)
+        for group in result.new_face_groups:
+            centroids = vertices[triangles[group]].mean(axis=1)
+            if any(front.matches(centroids, self.config.cluster_radius_m) for front in fronts):
+                continue
+            mask = np.zeros_like(new_faces)
+            mask[group] = True
+            front_mesh = _face_subset(mesh, mask)
+            fronts.append(InsertionFront.register(len(fronts) + 1, front_mesh, self.config))
+            new_faces[group] = True
+            new_component_count += 1
+
+        new_insert = _face_subset(mesh, new_faces)
         insert = known_insert
         if new_insert is not None:
             insert = new_insert if known_insert is None else _merge_inserts(known_insert, new_insert)
@@ -201,19 +223,25 @@ class InsertionTracker:
             status = "baseline"
         elif expected_segments_m is None:
             status = "deposition_unknown"
-        elif result.component_count:
+        elif new_component_count:
             status = "insertion_detected"
         else:
             status = "no_insertion"
         detected = status == "insertion_detected"
         clay = None
-        export_insert = None
-        if detected or not self._event_meshes_only:
+        export_meshes = detected or not self._event_meshes_only
+        if export_meshes or any(not front.covered for front in fronts):
             keep = ~result.insert_faces
             if table_plane is not None:
                 keep &= table_foreground_mask(mesh, table_plane, self.config.table_clearance_m)
             clay = _face_subset(mesh, keep)
-            export_insert = insert
+
+        tracked_fronts = observe_front_coverage(prior_fronts, clay, self.config)
+        tracked_fronts += tuple(fronts[len(prior_fronts):])
+        active_fronts = [front for front in tracked_fronts if not front.covered]
+        active_insert = None
+        for front in active_fronts:
+            active_insert = front.mesh if active_insert is None else _merge_inserts(active_insert, front.mesh)
 
         last_event = self._last_event_report if same_frame else None
         if detected:
@@ -222,7 +250,10 @@ class InsertionTracker:
             "schema": "behav3d.insertion.v1",
             "status": status,
             "insertion_detected": detected,
-            "new_component_count": int(result.component_count),
+            "orientation_update_active": bool(active_fronts),
+            "active_insert_ids": [front.component_id for front in active_fronts],
+            "insert_fronts": [front.report() for front in tracked_fronts],
+            "new_component_count": new_component_count,
             "frame_id": frame_id,
             "coordinate_units": "m",
             "scan_mesh": str(path),
@@ -232,7 +263,7 @@ class InsertionTracker:
                 self.config.expected_radius_m if expected_radius_m is None else expected_radius_m
             ),
             "observed_insert_triangle_count": int(np.count_nonzero(result.insert_faces)),
-            "new_insert_triangle_count": int(np.count_nonzero(result.new_faces)),
+            "new_insert_triangle_count": int(np.count_nonzero(new_faces)),
             "parameters": asdict(self.config),
         }
         if self._trim_table:
@@ -240,10 +271,17 @@ class InsertionTracker:
             report["table_plane_source"] = str(plane_source) if plane_source is not None else None
         if self._event_meshes_only:
             report["last_insert_report"] = str(last_event) if last_event is not None else None
-        _write_scene(destination, report, clay, export_insert)
+        _write_scene(
+            destination,
+            report,
+            clay if export_meshes else None,
+            insert if export_meshes else None,
+            active_insert,
+        )
         self._previous_path = None if table_unknown else path
         self._previous_mesh = None if table_unknown else mesh
         self._insert_mesh = insert
+        self._fronts = tracked_fronts
         self._frame_id = frame_id
         self._table_plane = table_plane
         self._table_plane_source = plane_source
