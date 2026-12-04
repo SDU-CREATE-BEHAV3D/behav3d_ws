@@ -113,11 +113,13 @@ geometry_representation_periodic_fault_scan_print_loop:
     candidate_session_path: "@session"
     candidate_output_dir: "@session/field_loop/cycle_0001"
     candidate_request_timeout_s: 120.0
-    candidate_mode:  gradient_lift
+    # Supported: z_lift, gradient_lift, gradient_walk, contour_heat_lift (orient field).
+    # This file is reloaded before candidate generation on each cycle.
+    candidate_mode: gradient_lift
     candidate_beads_per_step: 10  # Matches the current offline points_per_cycle.
 
     # Width mode selection:
-    #   fixed: candidate_bead_separation_mm controls center-to-center spacing.
+    #   fixed: source and endpoint separation are controlled independently.
     #          candidate_bead_width_mm records the nominal fixed bead width.
     #          targets omit volume_mm3 and printing uses the selected mode's
     #          dot_steps or segment_steps fallback.
@@ -130,12 +132,32 @@ geometry_representation_periodic_fault_scan_print_loop:
 
     # Common to both width modes.
     candidate_bead_height_mm: 20.0
+    candidate_source_spacing_mm: 3.0  # Arc-length resampling, including endpoints.
+    # Repair >60-degree start/end axis discontinuities within a lifted segment.
+    # This does not smooth neighboring beads; orient-field lift normally shares one axis.
+    candidate_normal_continuity: true
 
-    # Fixed mode parameters.
-    candidate_bead_separation_mm: 35.0
-    # Nominal measured width; separation is controlled independently above.
-    candidate_bead_width_mm: 40.0
+    # Fixed width mode only. Field width mode uses widths/overlap for separation.
+    candidate_source_separation_mm: 35.0  # Selected-source distance along contour.
+    candidate_endpoint_separation_mm: 20.0  # Final 3D endpoint distance.
+    candidate_bead_width_mm: 40.0  # Nominal width; does not determine fixed spacing.
 
+    # Orient-field mode: occupied goal vertices seed a separate heat field.
+    candidate_orientation_heat_t: 50.0
+    candidate_orientation_smoothing: 8
+    # True: orient-field axis determines both source displacement and tool axis.
+    # False: sequence gradient determines displacement; orient field changes axes only.
+    candidate_orientation_field_displacement: true
+    candidate_orientation_auto_update: false
+    # Increment this integer to refresh the held field before the next cycle.
+    # First use and goal changes always calculate a field automatically.
+    candidate_orientation_update_id: 0
+
+    # Existing gradient-walk settings, used only in gradient_walk mode.
+    candidate_walk_distance_mm: 12.0
+    candidate_walk_step_mm: 1.0
+    candidate_walk_max_steps: 32
+    candidate_walk_start_fraction: 0.25
     # Field mode parameters. These are ignored in fixed mode.
     candidate_width_field_path: ""
     candidate_bead_width_min_mm: 20.0
@@ -145,24 +167,25 @@ geometry_representation_periodic_fault_scan_print_loop:
     # 1.0 reduce extrusion; values above 1.0 increase it. Ignored in fixed mode
     # where target YAML has no per-candidate volume.
     candidate_volume_factor: 0.90
-    # For gradient_lift segment output, move start toward end by this distance.
+    # For gradient_lift/orient-field segments, move start toward end by this distance.
     # Ignored for dots and gradient_walk.
     candidate_segment_start_offset_mm: 10.0
 
-    # Optional extruder-vs-scan collision filter. A rejected candidate removes
-    # this geodesic neighborhood from the contour polyline, then selection
-    # continues until candidate_beads_per_step is filled or the contour ends.
-    use_collision: false
-    collision_exclusion_radius_mm: 2.0
-    collision_threshold_mm: 2.0
-    collision_samples_per_segment: 2
-    # Ignore the nozzle-tip neighborhood so intended TCP contact is allowed.
-    collision_tcp_exclusion_radius_mm: 2.0
+    # Whole-tool FCL checks at the bead-generating endpoint, including nozzle.
+    # No TCP exclusion, endpoint-phi gate or reprojection-distance rejection.
+    use_collision: true
+    collision_threshold_mm: 0.5  # Minimum surface separation; 0 = contact only.
+    collision_angle_step_deg: 4.0
+    collision_max_angle_deg: 40.0  # 0 disables angular recovery.
+    collision_retry_neighbors: true
+    collision_neighbors_per_side: 6  # Try -1,+1,...,-6,+6 on the same sampled branch.
+    collision_workcell_xacro_path: ""  # Auto: sibling urdf/workcell_macro.xacro.
     collision_extruder_mesh_path: /home/lab/behav3d_ws/src/custom_workcell/ur20_workcell/meshes/ram_extruder_v2_simplified.dae
 
-    # Print selection. Use "dots" for z_lift/simple point deposition,
-    # "segments" for oriented segment printing, or "auto" for legacy mode-based
-    # output. This selection is independent from gradient_lift/gradient_walk.
+    # Print selection is independent of the candidate strategy.
+    # "dots" deposits at each endpoint with its generated orientation, including
+    # contour_heat_lift. "segments" prints start/end pairs.
+    # Only "auto" selects output by strategy: walk -> segments; all other modes -> dots.
     print_mode: dots
     log_joint_currents: false
 
@@ -186,11 +209,12 @@ geometry_representation_periodic_fault_scan_print_loop:
     post_dot_retract_steps: 4000
     post_dot_retract_speed: 6000
 
-    # Oriented target generation. Used by candidate generation when enabled.
+    # Sequence-gradient orientation toggle. Walk and orient-field modes require
+    # orientation regardless of this toggle. Tangent sign does not flip the orient field.
     oriented_targets_enable: true
     oriented_tangent_sign: 1.0
     oriented_clamp_to_cone: true
-    oriented_cone_max_tilt_deg: 3.0
+    oriented_cone_max_tilt_deg: 40.0  # Maximum tilt from +Z (cone semi-angle).
     oriented_base_to_world_yaw_deg: 180.0
 
     # Segment print mode. Active when print_mode=segments,

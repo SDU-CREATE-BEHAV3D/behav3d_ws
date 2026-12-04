@@ -2,6 +2,12 @@
 
 For a fresh machine, follow [the short installation guide](INSTALL.md).
 
+Target geometry is implemented in the shared `lib_scalar.target_pipeline` used
+by both this workbench and the ROS field service. The workbench retains DDS,
+scene editing, persistence and representation; its geometry modules are import
+facades. See [the shared-pipeline and ROS configuration guide](../../../src/behav3d_py/behav3d_py/scalar_field/lib_scalar/TARGET_PIPELINE.md)
+in the repository for the per-cycle settings and integration contract.
+
 A persistent simulation session using PyVista/VTK, PyVistaQt, PySide6 and DDS
 visualization helpers. Uses the existing `behav3d` environment; no ROS or web
 server is required. Optional collision checking uses `python-fcl` and `pycollada`,

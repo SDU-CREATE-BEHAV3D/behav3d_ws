@@ -35,7 +35,9 @@ def options_from_dict(cls, values):
     builtins = asdict(cls())
     for key, value in values.items():
         default = builtins[key]
-        if isinstance(default, bool):
+        if default is None:
+            valid = value is None or isinstance(value, bool)
+        elif isinstance(default, bool):
             valid = isinstance(value, bool)
         elif isinstance(default, (int, float)):
             valid = isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
@@ -43,6 +45,10 @@ def options_from_dict(cls, values):
                 valid = valid and int(value) == value
         elif isinstance(default, str):
             valid = isinstance(value, str)
+        elif isinstance(default, tuple):
+            valid = isinstance(value, (tuple, list)) and len(value) == len(default) and all(isinstance(v, (int, float)) and math.isfinite(v) for v in value)
+            if valid:
+                values[key] = tuple(value)
         else:
             valid = isinstance(value, dict) and all(isinstance(v, bool) for v in value.values())
         if not valid:

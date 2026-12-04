@@ -138,7 +138,7 @@ class NeighborTests(unittest.TestCase):
                     baseline = s.prepare(p)
                     self.assertEqual(baseline.targets.count, 1)
                     blocked = baseline.targets.end_points[0].copy()
-                    with patch("workbench.collision.MeshChecker", FakeChecker):
+                    with patch("lib_scalar.collision.MeshChecker", FakeChecker):
                         preview = s.prepare(replace(p, collision_enabled=True))
                     self.assertEqual(preview.targets.count, 1)
                     self.assertEqual(preview.rules["collision"]["neighbor_recovered"], 1)

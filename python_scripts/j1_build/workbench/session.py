@@ -1,4 +1,4 @@
-"""Persistent loop state. The scalar/candidate/rule implementations are imported unchanged."""
+"""Persistent DDS/session coordinator around the shared target generator."""
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from pathlib import Path
@@ -21,10 +21,10 @@ from field_scan_loop_simulator_dds_v2 import (
 from lib_scalar.compute_phi_mask import evaluate_fixed_pose, make_scan_scene
 from lib_scalar.extract_phi_contour import extract_phi_contour
 from lib_scalar.geometry import load_triangle_mesh_legacy
-from lib_scalar.loop_simulation import ContourStage, compute_offset_contour_stage, generate_step_candidates
-from lib_scalar.print_targets import OrientedLineTargets, build_candidate_segment_targets, write_line_targets_yaml
-from lib_scalar.target_rules import apply_secondary_target_rules
+from lib_scalar.loop_simulation import ContourStage, compute_offset_contour_stage
+from lib_scalar.print_targets import write_line_targets_yaml
 from .config import Parameters, SimulationOptions
+from lib_scalar.target_pipeline import TargetPipeline
 from .telemetry import event
 from .width_field import WidthField, original_field_path
 from .target_history import TargetHistory
@@ -65,10 +65,7 @@ class Session:
         self.fixed_field_path = self.field_path
         self.original_field_path = Path(original_path) if original_path else original_field_path(self.fixed_field_path)
         self.width_cache = {}
-        self.orientation_solver = self.orientation_solver_key = None
-        self.heat_orientation_solver = self.heat_orientation_key = None
-        self.held_orientation = None
-        self.held_orientation_metadata = {}
+        self.pipeline = TargetPipeline()
         self.scan_path = Path(scan_path or data_root / "mesh/ScanMesh.stl")
         self.scan_scale, self.scan_yaw = scan_scale, scan_yaw
         self.field = load_field_state_npz(self.field_path)
@@ -86,8 +83,6 @@ class Session:
         self.diagnostic_cache = {}
         self.phantom_cache = None
         self.geometry_builds = 0
-        self.collision_checker = self.collision_scan = self.collision_key = None
-        self.collision_goal = self.collision_goal_vertices = None
         self.output = output_root / (datetime.now().strftime("session-%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6])
         self.output.mkdir(parents=True)
         self.target_history = TargetHistory(self.output)
@@ -248,9 +243,9 @@ class Session:
         if Path(path).resolve() != destination.resolve():
             shutil.copyfile(path, destination)
         metadata["snapshot"] = destination.relative_to(self.output).as_posix()
-        self.held_orientation, self.held_orientation_metadata = field, metadata
-        self.heat_orientation_key = (str(self.field_path), metadata["field_sha256"], metadata["heat_time"])
-        self.heat_orientation_solver = HeatOrientation(self.field.field_vertices_scaled + np.asarray(self.field.offset_xyz),
+        self.pipeline.held_orientation, self.pipeline.held_orientation_metadata = field, metadata
+        self.pipeline.heat_orientation_key = (metadata["field_sha256"], metadata["heat_time"])
+        self.pipeline.heat_orientation_solver = HeatOrientation(self.field.field_vertices_scaled + np.asarray(self.field.offset_xyz),
             self.field.field_faces, metadata["heat_time"])
 
     def prepare(self, parameters: Parameters, include_phantom=False, refresh_orientation=False) -> Preview:
@@ -273,120 +268,44 @@ class Session:
         geometry_seconds = perf_counter() - start
         event(self.output, "geometry", "finished", cycle=self.revision,
               seconds=geometry_seconds, cached=cached)
-        candidate_start = perf_counter()
         event(self.output, "candidates", "started", cycle=self.revision)
-        candidate_mode = "gradient_lift" if parameters.mode in {"contour_tangent_lift", "contour_heat_lift"} else parameters.mode
-        generation_diagnostics = {}
-        c = generate_step_candidates(
-            contour, self.field.field_faces, pose.field_vertices_world, self.field.heat_norm, pose.phi,
-            diagnostics=generation_diagnostics,
-            mode=candidate_mode, beads_per_step=parameters.count,
-            bead_separation_mm=parameters.source_separation_mm, bead_height_mm=parameters.height_mm,
-            walk_distance_mm=parameters.walk_distance_mm, walk_step_mm=parameters.walk_step_mm,
-            walk_max_steps=parameters.walk_max_steps, walk_tangent_sign=parameters.tangent_sign,
-            walk_start_fraction=parameters.walk_start_fraction, clamp_to_cone=parameters.clamp_to_cone,
-            cone_max_tilt_deg=parameters.cone_deg, contour_sample_spacing_mm=parameters.source_spacing_mm,
-            field_bead_widths=field_widths, bead_overlap_mm=parameters.overlap_mm if field_widths is not None else 0,
-        )
-        targets = build_candidate_segment_targets(
-            candidate_points=c.points, segment_start_points=c.segment_start_points,
-            candidate_mode=candidate_mode, field_vertices_world=pose.field_vertices_world,
-            field_faces=self.field.field_faces, field_scalar=self.field.heat_norm,
-            tangent_sign=parameters.tangent_sign, clamp_to_cone=parameters.clamp_to_cone,
-            cone_max_tilt_deg=parameters.cone_deg,
-        )
-        contour_orientation = None
-        orientation_field = None
-        orientation_seconds = 0.
-        if parameters.mode == "contour_tangent_lift":
-            from .contour_orientation import ContourOrientation
-            orientation_start = perf_counter()
-            solver_key = (str(self.field_path), input_metadata["field_sha256"])
-            if self.orientation_solver_key != solver_key:
-                self.orientation_solver = ContourOrientation(pose.field_vertices_world, self.field.field_faces)
-                self.orientation_solver_key = solver_key
-            contour_orientation = self.orientation_solver.solve(contour.contour_points, contour.contour_lines,
-                pose.phi, parameters.source_spacing_mm, parameters.orientation_window_mm)
-            targets = self.orientation_solver.lift(targets, contour_orientation, c.source_points,
-                parameters.height_mm * .001, parameters.clamp_to_cone, parameters.cone_deg)
-            c = replace(c, points=targets.end_points.copy(), segment_start_points=targets.start_points.copy())
-            orientation_seconds = perf_counter() - orientation_start
-            input_metadata["orientation"] = dict(source="Current phi contour; outward co-normal arc-length average",
-                sample_count=len(contour_orientation.points), branch_count=len(contour_orientation.curves),
-                averaging_window_mm=parameters.orientation_window_mm, application="source_displacement_before_rules")
-        if parameters.mode == "contour_heat_lift":
-            from .heat_orientation import HeatOrientation
-            orientation_start = perf_counter()
-            if (refresh_orientation or self.held_orientation is None
-                    or (parameters.orientation_auto_update
-                        and self.held_orientation_metadata.get("updated_at_cycle") != self.revision)
-                    or self.held_orientation_metadata.get("field_sha256") != input_metadata["field_sha256"]):
-                key = (str(self.field_path), input_metadata["field_sha256"], parameters.orientation_heat_t)
-                if self.heat_orientation_key != key:
-                    self.heat_orientation_solver = HeatOrientation(pose.field_vertices_world, self.field.field_faces, parameters.orientation_heat_t)
-                    self.heat_orientation_key = key
-                computed = self.heat_orientation_solver.solve(pose.phi,
-                    parameters.orientation_smoothing)
-                version = uuid.uuid4().hex
-                snapshot = self.output / "inputs" / f"orientation-{version}.npz"
-                metadata = dict(source="Occupied goal vertices (finite phi <= 0)", seed_source="occupied_vertices", field_version=version,
-                    field_sha256=input_metadata["field_sha256"], updated_at_cycle=self.revision,
-                    seed_count=len(computed.seeds), heat_time=parameters.orientation_heat_t,
-                    smoothing_iterations=parameters.orientation_smoothing, smoothing_strength=.5,
-                    snapshot=snapshot.relative_to(self.output).as_posix())
-                np.savez_compressed(snapshot, heat=computed.heat, raw=computed.raw, vectors=computed.vectors,
-                    seeds=computed.seeds, active=computed.active, metadata=np.array(json.dumps(metadata)))
-                self.held_orientation, self.held_orientation_metadata = computed, metadata
-            orientation_field = self.held_orientation
-            if parameters.orientation_field_displacement:
-                base = OrientedLineTargets(c.source_points.copy(), c.source_points.copy(),
-                    targets.start_z_dirs.copy(), targets.start_z_dirs.copy())
-                base = self.heat_orientation_solver.orient(base, orientation_field, parameters.clamp_to_cone, parameters.cone_deg)
-                targets = OrientedLineTargets(c.source_points.copy(),
-                    c.source_points + parameters.height_mm * .001 * base.end_z_dirs,
-                    base.end_z_dirs.copy(), base.end_z_dirs.copy())
-                c = replace(c, points=targets.end_points.copy(), segment_start_points=targets.start_points.copy())
-            orientation_seconds = perf_counter() - orientation_start
-            input_metadata["orientation"] = dict(self.held_orientation_metadata,
-                application="source_displacement_before_rules" if parameters.orientation_field_displacement else "final_axes_only")
-        targets, rules = apply_secondary_target_rules(
-            targets, candidate_mode=candidate_mode, bead_height_m=parameters.height_mm * 0.001,
-            bead_separation_m=parameters.endpoint_separation_mm * 0.001,
-            normal_continuity_rule=parameters.normal_continuity,
-            bead_widths_m=c.bead_widths if field_widths is not None else None,
-            bead_overlap_m=parameters.overlap_mm * 0.001 if field_widths is not None else 0,
-        )
-        keep = np.asarray(rules["kept_indices"], dtype=int)
-        widths = (np.asarray(c.bead_widths)[keep].copy() if field_widths is not None else
-                  np.full(targets.count, parameters.width_mm * 0.001))
-        if orientation_field is not None and not parameters.orientation_field_displacement:
-            orientation_start = perf_counter()
-            targets = self.heat_orientation_solver.orient(targets, orientation_field, parameters.clamp_to_cone, parameters.cone_deg)
-            orientation_seconds += perf_counter() - orientation_start
-        collision_seconds = 0.
-        collision_debug = None
-        preview_sources = c.source_points[keep]
+        tool = None
         if parameters.collision_enabled:
-            collision_start = perf_counter()
-            targets, keep, widths, statistics, preview_sources = self._check_collisions(
-                targets, c.source_points, keep, widths, parameters, pose, input_metadata,
-                contour, field_widths, contour_orientation, orientation_field)
-            rules["collision"] = statistics
-            rules["kept_indices"] = keep
-            collision_seconds = perf_counter() - collision_start
-            collision_debug = dict(tool=self.collision_checker.tool, candidates=statistics["candidates"])
-        from .batch_diagnostics import batch_accounting
-        accounting = batch_accounting(parameters, generation_diagnostics, rules, targets.count)
-        rules["batch_accounting"] = accounting
-        input_metadata["batch_accounting"] = accounting
-        preview = Preview(uuid.uuid4().hex, self.revision, parameters, pose, contour, c, targets, rules,
-                          preview_sources, {"geometry_s": geometry_seconds,
-                          "candidates_s": perf_counter() - candidate_start,
-                          "orientation_s": orientation_seconds,
-                          "collision_s": collision_seconds,
-                          "preview_s": perf_counter() - start}, cached,
-                          bead_widths_m=widths, input_metadata=input_metadata, contour_orientation=contour_orientation,
-                          orientation_field=orientation_field, collision_debug=collision_debug)
+            from .tool_geometry import ToolGeometry, resolve_xacro
+            xacro = resolve_xacro(self.data_root, parameters.collision_xacro_path)
+            mesh = Path(parameters.collision_mesh_path).expanduser() if parameters.collision_mesh_path else None
+            if mesh is not None and not mesh.is_absolute():
+                mesh = self.data_root / mesh
+            tool = ToolGeometry.load(xacro, mesh)
+            event(self.output, "collision", "started", cycle=self.revision, requested=parameters.count)
+        batch = self.pipeline.generate(pose, contour, self.field.field_faces, self.field.heat_norm, parameters,
+            goal_key=input_metadata["field_sha256"], cycle=self.revision, field_widths=field_widths,
+            refresh_orientation=refresh_orientation, tool=tool, scan_mesh=self.current_scan)
+        input_metadata.update({k: v for k, v in batch.metadata.items() if k != "field_sha256"})
+        if batch.orientation_field is not None:
+            metadata = self.pipeline.held_orientation_metadata
+            snapshot = self.output / "inputs" / f"orientation-{metadata['field_version']}.npz"
+            metadata["snapshot"] = snapshot.relative_to(self.output).as_posix()
+            if not snapshot.exists():
+                field = batch.orientation_field
+                np.savez_compressed(snapshot, heat=field.heat, raw=field.raw, vectors=field.vectors,
+                    seeds=field.seeds, active=field.active, metadata=np.array(json.dumps(metadata)))
+            input_metadata["orientation"]["snapshot"] = metadata["snapshot"]
+        if tool is not None:
+            for label, path in (("xacro", tool.xacro_path), ("mesh", tool.mesh_path)):
+                destination = self.output / "inputs" / f"tool-{tool.metadata[label + '_sha256']}{path.suffix}"
+                if not destination.exists():
+                    shutil.copyfile(path, destination)
+                input_metadata["collision"][label + "_snapshot"] = destination.relative_to(self.output).as_posix()
+            statistics = batch.rules["collision"]
+            event(self.output, "collision", "finished", cycle=self.revision,
+                  checked=statistics["checked"], rejected=statistics["rejected"], rotated=statistics["rotated"])
+        accounting = batch.rules["batch_accounting"]
+        targets = batch.targets
+        preview = Preview(uuid.uuid4().hex, self.revision, parameters, pose, contour, batch.candidates, targets, batch.rules,
+            batch.sources, {"geometry_s": geometry_seconds, **batch.timings, "preview_s": perf_counter() - start}, cached,
+            bead_widths_m=batch.bead_widths_m, input_metadata=input_metadata, contour_orientation=batch.contour_orientation,
+            orientation_field=batch.orientation_field, collision_debug=batch.collision_debug)
         self.preview = preview
         event(self.output, "candidates", "finished", cycle=self.revision,
               seconds=preview.timings["candidates_s"], targets=targets.count,
@@ -404,64 +323,49 @@ class Session:
                   seconds=preview.timings["phantom_s"])
         return preview
 
-    def _check_collisions(self, targets, sources, keep, widths, parameters, pose, metadata,
-                          contour, field_widths, contour_orientation, orientation_field):
-        from .tool_geometry import ToolGeometry, resolve_xacro
-        from .collision import MeshChecker, GoalAttachment, filter_targets
-        from lib_scalar.target_rules import remove_close_endpoint_targets_with_indices
-        xacro = resolve_xacro(self.data_root, parameters.collision_xacro_path)
-        mesh = Path(parameters.collision_mesh_path).expanduser() if parameters.collision_mesh_path else None
-        if mesh is not None and not mesh.is_absolute():
-            mesh = self.data_root / mesh
-        tool = ToolGeometry.load(xacro, mesh)
-        key = (tool.metadata["xacro_sha256"], tool.metadata["mesh_sha256"], tool.metadata["anchor"],
-               tuple(tool.target_from_model.ravel()))
-        if self.collision_scan is not self.current_scan or self.collision_key != key:
-            self.collision_checker = MeshChecker(tool, np.asarray(self.current_scan.vertices), np.asarray(self.current_scan.triangles))
-            self.collision_scan, self.collision_key = self.current_scan, key
-        if self.collision_goal_vertices is not pose.field_vertices_world:
-            self.collision_goal = GoalAttachment(pose.field_vertices_world, self.field.field_faces)
-            self.collision_goal_vertices = pose.field_vertices_world
-        collision_inputs = dict(tool.metadata, backend="FCL triangle BVH + watertight containment",
-                                scope="Current scan, accepted beads and added scene meshes; bead-generating endpoint pose only",
-                                evaluation="endpoint")
-        for label, path in (("xacro", tool.xacro_path), ("mesh", tool.mesh_path)):
-            destination = self.output / "inputs" / f"tool-{tool.metadata[label + '_sha256']}{path.suffix}"
-            if not destination.exists():
-                shutil.copyfile(path, destination)
-            collision_inputs[label + "_snapshot"] = destination.relative_to(self.output).as_posix()
-        event(self.output, "collision", "started", cycle=self.revision, targets=targets.count)
-        batch = filter_targets(targets, sources[keep], self.collision_checker, self.collision_goal, parameters)
-        if parameters.collision_retry_neighbors and batch.statistics["rejected"]:
-            from .collision_neighbors import ContourNeighbors, recover_neighbors, build_neighbor_target
-            neighbors = ContourNeighbors(contour.contour_points, contour.contour_lines, parameters.source_spacing_mm * .001)
-            def build(source):
-                return build_neighbor_target(self, source, parameters, pose, field_widths, contour_orientation, orientation_field)
-            batch = recover_neighbors(batch, targets, sources[keep], widths, neighbors, build,
-                                      self.collision_checker, self.collision_goal, parameters)
-        source_indices = keep.copy()
-        selected_sources = batch.sources if batch.sources is not None else sources[keep][batch.kept_indices]
-        widths = batch.bead_widths if batch.bead_widths is not None else widths[batch.kept_indices]
-        keep = keep[batch.kept_indices]
-        # A searched displacement can bring previously separated endpoints together.
-        filtered, removed, final_keep = remove_close_endpoint_targets_with_indices(batch.targets,
-            min_distance_m=parameters.endpoint_separation_mm * .001,
-            bead_widths_m=widths if parameters.width_mode == "field" else None,
-            bead_overlap_m=parameters.overlap_mm * .001 if parameters.width_mode == "field" else 0)
-        statistics = dict(batch.statistics, endpoint_spacing_removed_after_search=removed)
-        for i, record in enumerate(statistics["candidates"]):
-            record["source_index"] = int(source_indices[i])
-            if record["accepted"]:
-                position = int(np.flatnonzero(batch.kept_indices == i)[0])
-                record["retained"] = bool(position in final_keep)
-                if not record["retained"]:
-                    record["reason"] = "Removed by endpoint spacing after collision search"
-            else:
-                record["retained"] = False
-        metadata["collision"] = dict(collision_inputs, statistics=statistics)
-        event(self.output, "collision", "finished", cycle=self.revision,
-              checked=statistics["checked"], rejected=statistics["rejected"], rotated=statistics["rotated"])
-        return filtered, keep[final_keep], widths[final_keep], statistics, selected_sources[final_keep]
+    @property
+    def orientation_solver(self):
+        return self.pipeline.orientation_solver
+
+    @property
+    def orientation_solver_key(self):
+        return self.pipeline.orientation_solver_key
+
+    @property
+    def heat_orientation_solver(self):
+        return self.pipeline.heat_orientation_solver
+
+    @property
+    def heat_orientation_key(self):
+        return self.pipeline.heat_orientation_key
+
+    @property
+    def held_orientation(self):
+        return self.pipeline.held_orientation
+
+    @property
+    def held_orientation_metadata(self):
+        return self.pipeline.held_orientation_metadata
+
+    @property
+    def collision_checker(self):
+        return self.pipeline.collision_checker
+
+    @property
+    def collision_scan(self):
+        return self.pipeline.collision_scan
+
+    @property
+    def collision_key(self):
+        return self.pipeline.collision_key
+
+    @property
+    def collision_goal(self):
+        return self.pipeline.collision_goal
+
+    @property
+    def collision_goal_vertices(self):
+        return self.pipeline.collision_goal_vertices
 
     def _batch_deposits(self, preview, path):
         p = preview.parameters

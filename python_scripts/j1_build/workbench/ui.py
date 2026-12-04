@@ -636,6 +636,9 @@ class Workbench(QtWidgets.QMainWindow):
     def parameters(self):
         values = {}
         for name in asdict(Parameters()):
+            if name not in self.controls:
+                values[name] = getattr(self.parameter_defaults, name)
+                continue
             widget = self.controls[name]
             if isinstance(widget, QtWidgets.QCheckBox):
                 value = widget.isChecked()
@@ -695,6 +698,7 @@ class Workbench(QtWidgets.QMainWindow):
             self.submit("open_state", state_path=path)
 
     def apply_state_controls(self, extra):
+        self.parameter_defaults = options_from_dict(Parameters, extra["parameters"])
         self.display_defaults = options_from_dict(DisplayOptions, extra["view"]["display"])
         self.simulation_defaults = options_from_dict(SimulationOptions, extra["simulation"])
         values = {**extra["parameters"], **extra["simulation"]}

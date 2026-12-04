@@ -45,6 +45,27 @@ CANDIDATE_MARKER_CLEAR_BEFORE = True
 FIELDS_NODE_NAME = "/behav3d_fields"
 CANDIDATE_PARAM_TIMEOUT_S = 8.0
 
+GENERATION_PARAMETER_DEFAULTS = {
+    "candidate_source_spacing_mm": 3.0,
+    "candidate_source_separation_mm": -1.0,
+    "candidate_endpoint_separation_mm": -1.0,
+    "candidate_normal_continuity": True,
+    "candidate_orientation_heat_t": 2000.0,
+    "candidate_orientation_smoothing": 8,
+    "candidate_orientation_field_displacement": True,
+    "candidate_orientation_auto_update": False,
+    "candidate_orientation_update_id": 0,
+    "candidate_walk_distance_mm": 12.0,
+    "candidate_walk_step_mm": 1.0,
+    "candidate_walk_max_steps": 32,
+    "candidate_walk_start_fraction": 0.25,
+    "collision_angle_step_deg": 5.0,
+    "collision_max_angle_deg": 30.0,
+    "collision_retry_neighbors": False,
+    "collision_neighbors_per_side": 2,
+    "collision_workcell_xacro_path": "",
+}
+
 
 class GeometryRepresentationScanPrintLoopNode(Node):
     """
@@ -302,8 +323,12 @@ class GeometryRepresentationScanPrintLoopNode(Node):
                         output_dir=cycle_candidate_output_dir,
                         candidate_mode=rt.candidate_mode,
                         beads_per_step=rt.candidate_beads_per_step,
-                        bead_separation_mm=rt.candidate_bead_separation_mm,
+                        bead_separation_mm=rt.candidate_source_separation_mm,
                         bead_height_mm=rt.candidate_bead_height_mm,
+                        walk_distance_mm=rt.candidate_walk_distance_mm,
+                        walk_step_mm=rt.candidate_walk_step_mm,
+                        walk_max_steps=rt.candidate_walk_max_steps,
+                        walk_start_fraction=rt.candidate_walk_start_fraction,
                         orient_with_tangent=rt.oriented_targets_enable,
                         tangent_sign=rt.oriented_tangent_sign,
                         clamp_to_cone=rt.oriented_clamp_to_cone,
@@ -1218,35 +1243,32 @@ class GeometryRepresentationScanPrintLoopNode(Node):
             ),
             Parameter("use_collision", value=rt.use_collision),
             Parameter(
-                "collision_exclusion_radius_mm",
-                value=rt.collision_exclusion_radius_mm,
-            ),
-            Parameter(
                 "collision_threshold_mm",
                 value=rt.collision_threshold_mm,
-            ),
-            Parameter(
-                "collision_samples_per_segment",
-                value=rt.collision_samples_per_segment,
-            ),
-            Parameter(
-                "collision_tcp_exclusion_radius_mm",
-                value=rt.collision_tcp_exclusion_radius_mm,
             ),
             Parameter(
                 "collision_extruder_mesh_path",
                 value=rt.collision_extruder_mesh_path,
             ),
         ]
+        for name in GENERATION_PARAMETER_DEFAULTS:
+            if not name.startswith("candidate_walk_"):
+                params.append(Parameter(name, value=getattr(rt, name)))
+        # Keep explicit false/zero requests aligned with the legacy service defaults.
+        params.extend([
+            Parameter("orient_with_tangent_default", value=rt.oriented_targets_enable),
+            Parameter("clamp_to_cone_default", value=rt.oriented_clamp_to_cone),
+            Parameter("cone_max_tilt_deg_default", value=rt.oriented_cone_max_tilt_deg),
+        ])
         node_name = set_remote_parameters(
             self,
             remote_node_name=FIELDS_NODE_NAME,
             params=params,
             timeout_s=CANDIDATE_PARAM_TIMEOUT_S,
-            label="candidate width",
+            label="candidate generation",
         )
         self.get_logger().info(
-            "[geometry_representation_scan_print_loop] Candidate width params set: "
+            "[geometry_representation_scan_print_loop] Candidate generation params set: "
             f"node={node_name} mode={rt.candidate_width_mode} "
             f"fixed_width_mm={rt.candidate_bead_width_mm:.3f} "
             f"range_mm=({rt.candidate_bead_width_min_mm:.3f}, "
@@ -1255,11 +1277,9 @@ class GeometryRepresentationScanPrintLoopNode(Node):
             f"volume_factor={rt.candidate_volume_factor:.6f} "
             f"target_output_mode={rt.print_mode} "
             f"segment_start_offset_mm={rt.candidate_segment_start_offset_mm:.3f} "
+            f"source_separation_mm={rt.candidate_source_separation_mm:.3f} endpoint_separation_mm={rt.candidate_endpoint_separation_mm:.3f} "
             f"use_collision={rt.use_collision} "
-            f"collision_exclusion_radius_mm={rt.collision_exclusion_radius_mm:.3f} "
             f"collision_threshold_mm={rt.collision_threshold_mm:.3f} "
-            f"collision_samples={rt.collision_samples_per_segment} "
-            f"collision_tcp_exclusion_radius_mm={rt.collision_tcp_exclusion_radius_mm:.3f} "
             f"field='{rt.candidate_width_field_path}'"
         )
 
@@ -1326,13 +1346,12 @@ class GeometryRepresentationScanPrintLoopNode(Node):
         candidate_output_dir = self._resolve_run_session_token(self._cfg_str(cfg, "candidate_output_dir"), run_session_path)
         candidate_request_timeout_s = self._cfg_float(cfg, "candidate_request_timeout_s")
         candidate_mode = self._cfg_str(cfg, "candidate_mode").strip().lower()
-        if candidate_mode not in ("z_lift", "gradient_lift"):
+        if candidate_mode not in ("z_lift", "gradient_lift", "gradient_walk", "contour_heat_lift"):
             raise ValueError(
                 "geometry_representation_scan_print_loop supports candidate_mode "
-                "'z_lift' or 'gradient_lift'."
+                "'z_lift', 'gradient_lift', 'gradient_walk' or 'contour_heat_lift'."
             )
         candidate_beads_per_step = self._cfg_int(cfg, "candidate_beads_per_step")
-        candidate_bead_separation_mm = self._cfg_float(cfg, "candidate_bead_separation_mm")
         candidate_bead_height_mm = self._cfg_float(cfg, "candidate_bead_height_mm")
         candidate_width_mode = self._cfg_str(cfg, "candidate_width_mode").strip().lower()
         if candidate_width_mode not in ("fixed", "field"):
@@ -1367,31 +1386,38 @@ class GeometryRepresentationScanPrintLoopNode(Node):
         if candidate_segment_start_offset_mm < 0.0:
             raise ValueError("candidate_segment_start_offset_mm must be >= 0")
         use_collision = self._cfg_bool(cfg, "use_collision")
-        collision_exclusion_radius_mm = self._cfg_float(
-            cfg,
-            "collision_exclusion_radius_mm",
-        )
         collision_threshold_mm = self._cfg_float(cfg, "collision_threshold_mm")
-        collision_samples_per_segment = self._cfg_int(
-            cfg,
-            "collision_samples_per_segment",
-        )
-        collision_tcp_exclusion_radius_mm = self._cfg_float(
-            cfg,
-            "collision_tcp_exclusion_radius_mm",
-        )
-        collision_extruder_mesh_path = self._cfg_str(
-            cfg,
-            "collision_extruder_mesh_path",
-        )
-        if collision_exclusion_radius_mm < 0.0:
-            raise ValueError("collision_exclusion_radius_mm must be >= 0")
-        if collision_threshold_mm < 0.0:
-            raise ValueError("collision_threshold_mm must be >= 0")
-        if collision_samples_per_segment < 1:
-            raise ValueError("collision_samples_per_segment must be >= 1")
-        if collision_tcp_exclusion_radius_mm < 0.0:
-            raise ValueError("collision_tcp_exclusion_radius_mm must be >= 0")
+        collision_extruder_mesh_path = self._cfg_str(cfg, "collision_extruder_mesh_path")
+        generation_parameters = {}
+        for key, default in GENERATION_PARAMETER_DEFAULTS.items():
+            raw = cfg.get(key, default)
+            if isinstance(default, str):
+                if not isinstance(raw, str):
+                    raise ValueError(f"{key} must be a string (empty means auto)")
+                generation_parameters[key] = raw.strip()
+                continue
+            parser = self._as_bool if isinstance(default, bool) else self._as_int if isinstance(default, int) else self._as_float if isinstance(default, float) else self._as_str
+            generation_parameters[key] = parser(raw)
+        for key in ("candidate_source_separation_mm", "candidate_endpoint_separation_mm"):
+            if generation_parameters[key] < 0:
+                # Read old configs without requiring a redundant third control in new ones.
+                if "candidate_bead_separation_mm" not in cfg:
+                    raise ValueError(f"{key} must be supplied and >= 0")
+                generation_parameters[key] = self._cfg_float(cfg, "candidate_bead_separation_mm")
+        for key in ("candidate_source_spacing_mm", "candidate_orientation_heat_t", "candidate_walk_step_mm", "collision_angle_step_deg"):
+            if not np.isfinite(generation_parameters[key]) or generation_parameters[key] <= 0:
+                raise ValueError(f"{key} must be finite and > 0")
+        for key in ("candidate_source_separation_mm", "candidate_endpoint_separation_mm", "candidate_walk_distance_mm"):
+            if not np.isfinite(generation_parameters[key]) or generation_parameters[key] < 0:
+                raise ValueError(f"{key} must be finite and >= 0")
+        bounds = dict(candidate_orientation_smoothing=(0, 50), candidate_orientation_update_id=(0, 2**31 - 1),
+            candidate_walk_max_steps=(1, 100000), candidate_walk_start_fraction=(0, 1),
+            collision_neighbors_per_side=(1, 100), collision_max_angle_deg=(0, 90), collision_angle_step_deg=(.001, 90))
+        for key, (low, high) in bounds.items():
+            if not low <= generation_parameters[key] <= high:
+                raise ValueError(f"{key} must be between {low} and {high}")
+        if not np.isfinite(collision_threshold_mm) or collision_threshold_mm < 0:
+            raise ValueError("collision_threshold_mm must be finite and >= 0")
         if candidate_width_mode == "fixed" and candidate_bead_width_mm <= 0.0:
             raise ValueError("candidate_bead_width_mm must be > 0 in fixed mode")
         if candidate_width_mode == "field":
@@ -1502,7 +1528,6 @@ class GeometryRepresentationScanPrintLoopNode(Node):
             'candidate_request_timeout_s',
             'candidate_mode',
             'candidate_beads_per_step',
-            'candidate_bead_separation_mm',
             'candidate_bead_height_mm',
             'candidate_width_mode',
             'candidate_bead_width_mm',
@@ -1513,10 +1538,7 @@ class GeometryRepresentationScanPrintLoopNode(Node):
             'candidate_volume_factor',
             'candidate_segment_start_offset_mm',
             'use_collision',
-            'collision_exclusion_radius_mm',
             'collision_threshold_mm',
-            'collision_samples_per_segment',
-            'collision_tcp_exclusion_radius_mm',
             'collision_extruder_mesh_path',
             'oriented_targets_enable',
             'oriented_tangent_sign',
@@ -1551,6 +1573,7 @@ class GeometryRepresentationScanPrintLoopNode(Node):
             'max_cycles'
             )
         }
+        values.update(generation_parameters)
         values["config"] = cfg
         return SimpleNamespace(**values)
 

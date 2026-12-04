@@ -278,7 +278,7 @@ class CollisionTests(unittest.TestCase):
             resumed = restored.prepare(restored_p)
             np.testing.assert_array_equal(preview.targets.end_points, resumed.targets.end_points)
             # Disabled means no geometry load or filter invocation at all.
-            with patch.object(session, "_check_collisions", side_effect=AssertionError("disabled")):
+            with patch.object(session.pipeline, "_check_collisions", side_effect=AssertionError("disabled")):
                 session.prepare(replace(p, collision_enabled=False))
 
 
