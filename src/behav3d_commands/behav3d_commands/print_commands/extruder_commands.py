@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import threading
 from typing import Any, Dict, Optional
 
 from rclpy.node import Node
@@ -20,6 +21,11 @@ class ExtruderCommands:
         self._print_ac = ActionClient(node, PrintTime, "print")
         self._print_steps_ac = ActionClient(node, PrintSteps, "print_steps")
         self._update_cfg_cli = node.create_client(UpdatePrintConfig, "update_print_config")
+        self._steps_lock = threading.RLock()
+        self._steps_stopping = False
+        self._pending_steps = set()
+        self._active_steps = {}
+        self._steps_unknown = False
 
     def register(self, router) -> None:
         router.register("print_time", self._handle_print_time)
@@ -162,6 +168,9 @@ class ExtruderCommands:
         fut.add_done_callback(_on_goal_response)
 
     def _handle_print_steps(self, payload: Dict[str, Any], cmd: Command) -> None:
+        if self._steps_stopping:
+            cmd.finish_flag(ok=False, phase="exec", error="Extruder stop requested")
+            return
         steps = int(payload.get("steps", 0))
         speed = int(payload.get("speed", 0))
         reverse = bool(payload.get("reverse", False))
@@ -180,19 +189,50 @@ class ExtruderCommands:
         self._node.get_logger().info(
             f"PRINT_STEPS: sending goal steps={steps} speed={speed} reverse={reverse} use_prev={use_prev}"
         )
-        fut = self._print_steps_ac.send_goal_async(goal)
+        with self._steps_lock:
+            stopped = self._steps_stopping
+            if not stopped:
+                fut = self._print_steps_ac.send_goal_async(goal)
+                self._pending_steps.add(fut)
+        if stopped:
+            cmd.finish_flag(ok=False, phase="exec", error="Extruder stop requested")
+            return
 
         def _on_goal_response(gf):
-            gh = gf.result()
+            try:
+                gh = gf.result()
+            except Exception as exc:
+                with self._steps_lock:
+                    self._pending_steps.discard(gf)
+                    self._steps_unknown = True
+                cmd.finish_flag(ok=False, phase="exec", error=f"print_steps acceptance unknown: {exc}")
+                return
+            with self._steps_lock:
+                self._pending_steps.discard(gf)
+                if gh and gh.accepted:
+                    self._active_steps[id(gh)] = gh
+                stopping = self._steps_stopping
             if not gh or not gh.accepted:
                 cmd.finish_flag(ok=False, phase="exec", error="print_steps goal rejected")
                 return
-            res_fut = gh.get_result_async()
-            res_fut.add_done_callback(_on_result)
+            try:
+                res_fut = gh.get_result_async()
+            except Exception as exc:
+                with self._steps_lock:
+                    self._steps_unknown = True
+                if stopping:
+                    self._cancel_steps(gh)
+                cmd.finish_flag(ok=False, phase="exec", error=f"print_steps result request failed: {exc}")
+                return
+            res_fut.add_done_callback(lambda rf: _on_result(rf, gh))
+            if stopping:
+                self._cancel_steps(gh)
 
-        def _on_result(rf):
+        def _on_result(rf, gh):
             try:
                 wrap = rf.result()
+                with self._steps_lock:
+                    self._active_steps.pop(id(gh), None)
                 result = wrap.result
                 status = wrap.status
                 ok = bool(result.success)
@@ -208,9 +248,39 @@ class ExtruderCommands:
                     error=None if ok else result.reason,
                 )
             except Exception as exc:
+                with self._steps_lock:
+                    self._steps_unknown = True
                 cmd.finish_flag(ok=False, phase="exec", error=f"exception waiting result: {exc}")
 
         fut.add_done_callback(_on_goal_response)
+
+    def request_steps_stop(self):
+        """Latch a stop and cancel this client's active or late-accepted step goals."""
+        with self._steps_lock:
+            self._steps_stopping = True
+            handles = list(self._active_steps.values())
+        for handle in handles:
+            self._cancel_steps(handle)
+
+    def _cancel_steps(self, handle):
+        try:
+            future = handle.cancel_goal_async()
+
+            def done(result):
+                try:
+                    if not result.result().goals_canceling:
+                        self._node.get_logger().warn('Extruder step goal was no longer cancelable')
+                except Exception as exc:
+                    self._node.get_logger().error(f'Extruder step cancellation failed: {exc}')
+
+            future.add_done_callback(done)
+        except Exception as exc:
+            self._node.get_logger().error(f'Extruder step cancellation failed: {exc}')
+
+    @property
+    def steps_stopped(self):
+        with self._steps_lock:
+            return not (self._pending_steps or self._active_steps or self._steps_unknown)
 
     def _handle_print_time_delayed(self, payload: Dict[str, Any], cmd: Command) -> None:
         offset_s = float(payload.get("offset_s", 0.0))

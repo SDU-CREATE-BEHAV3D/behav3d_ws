@@ -2,26 +2,34 @@ print_yaml_and_scan_sequence:
   ros__parameters:
     # Flow:
     #   1) home
-    #   2) print all YAML targets, grouped by points_per_cycle
-    #   3) scan once after the final target
-    #   4) reconstruct/update world mesh
-    yaml_path: /home/lab/behav3d_ws/yaml/A03/Test.yaml
+    #   2) print points_per_cycle targets (last group may be smaller)
+    #   3) scan and reconstruct/update world mesh when enable_scan=true
+    #   4) repeat 2-3 until all YAML targets are processed
+    # dots: one stationary deposit at each segment end (or each flat target).
+    # segments: extrude along each start-to-end path; requires segment YAML.
+    # auto: segments for segment YAML, otherwise dots.
+    print_mode: dots
+    yaml_path: /home/lab/behav3d_ws/yaml/E01/lamine_lattice10edge.yaml
     frame_id: world
-    points_per_cycle: 1
+    # Reload before each bead/scan and after their ENTER confirmations.
+    # Group size edits apply to the next group; target file/frame need a restart.
+    points_per_cycle: 5  # Targets to print between scans.
     home_before: true
     home_after: true
     timeout_s: 0.0
     debug_mode: false
     # When true, require ENTER before moving to each print target.
-    prompt_before_print: true
+    prompt_before_print: false
     prompt_before_scan: false
 
     # Dot print parameters. The N/E values are net bead material steps; do not
     # add retract manually. The forward command includes retract automatically,
     # then the configured retract is executed after deposition.
+    # E01 pilot: 20 mm target height is encoded by the YAML geometry.
+    # 27 mL = 27000 mm3; round(27000 * 0.8148733086) = 22002 net steps.
     print_eef_link: extruder_tcp
-    dot_steps_n: 100
-    dot_steps_e: 18800
+    dot_steps_n: 19500  # Normal (N): absolute net steps per bead.
+    dot_steps_e: 14000  # Edge (E): absolute net steps per bead.
     # Used only when a YAML target provides volume_mm3; it overrides N/E steps.
     # Theoretical unit calibration: 64000 steps / (pi * 50^2 mm2 * 10 mm).
     # Do not use this conversion constant to tune extrusion. Adjust the source
@@ -29,18 +37,32 @@ print_yaml_and_scan_sequence:
     extrusion_steps_per_mm3: 0.8148733086
     dot_speed: 2800
     # Compensation is automatic when both retract values are positive.
-    post_dot_retract_steps: 200
-    post_dot_retract_speed: 10000
+    post_dot_retract_steps: 4000
+    post_dot_retract_speed: 6000
     approach_z_offset_m: 0.1
     dot_z_offset_m: 0.04
     pre_dot_vel_scale: 0.30
-    dot_vel_scale: 0.2
-    print_accel_scale: 0.2
+    dot_vel_scale: 0.1
+    print_accel_scale: 0.1
     dwell_s: 0.3
     print_publish_markers: true
-    print_axis_length: 0.05
-    print_axis_radius: 0.003
+    print_axis_length: 0.01
+    print_axis_radius: 0.002
     print_clear_markers_before: true
+
+    # Active for print_mode=segments, or auto with segment YAML.
+    # Net material per segment; volume_mm3 in the YAML overrides this fallback.
+    segment_steps: 22002
+    segment_steps_per_second: 2800
+    segment_approach_z_offset_m: 0.1
+    segment_travel_z_offset_m: 0.04
+    segment_approach_vel_scale: 0.30
+    segment_travel_vel_scale: 0.1
+    segment_print_vel_scale: 0.01
+    segment_accel_scale: 0.1
+    post_segment_wait_s: 0.3
+    post_segment_retract_steps: 4000
+    post_segment_retract_speed: 7000
 
     # Scan execution. These match the current scan_sequence.py / ScanSession path.
     enable_scan: true
@@ -65,17 +87,18 @@ print_yaml_and_scan_sequence:
     scan_axis_radius: 0.003
     scan_clear_markers_before: true
     scan_clear_markers_after: true
-    scan_follow_printed_z: false
+    # Grid scan Z = highest printed target Z + grid_z_off.
+    scan_follow_printed_z: true
 
     # Grid sweep parameters from scan_sequence_test.yaml.
-    grid_width: 1.50
-    grid_height: 0.55
-    grid_center_x: 0.01
-    grid_center_y: 0.85
+    grid_width: 0.40
+    grid_height: 0.40
+    grid_center_x: 0.00
+    grid_center_y: 0.83
     grid_center_z: -0.05
-    grid_z_off: 0.60
-    grid_nx: 13
-    grid_ny: 5
+    grid_z_off: 0.50
+    grid_nx: 4
+    grid_ny: 4
     grid_row_major: false
     grid_use_tf_orientation: true
 
@@ -126,7 +149,7 @@ print_yaml_and_scan_sequence:
     reconstruct_device: CPU:0
     reconstruct_request_timeout_s: 10.0
     wait_reconstruction_outputs: true
-    color_to_depth_wait_timeout_s: 60.0
+    color_to_depth_wait_timeout_s: 65.0
     tsdf_wait_timeout_s: 180.0
     update_world_mesh: true
     tsdf_center_crop_enable: true

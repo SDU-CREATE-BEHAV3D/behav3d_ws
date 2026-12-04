@@ -1,5 +1,6 @@
 """Measured mesh colors and RViz triangle publication without ROS transport."""
 import importlib.util
+import os
 from pathlib import Path
 import sys
 from types import SimpleNamespace as NS
@@ -75,9 +76,11 @@ def world(monkeypatch, tmp_path):
     node._mesh_accumulate = False
     node._mesh_active_marker_ids = []
     node._mesh_staged_paths_by_kind = {}
+    node._ply_marker_cache = {}
     node._mesh_stage_keep = 20
     node._mesh_stage_dir = tmp_path / 'staged'
     node._mesh_pub = Mock()
+    node._display_publishers = {'scan': Mock(), 'field': Mock()}
     node._refresh_mesh_accumulate_settings = Mock()
     node._ply_marker_max_triangles = 0
     node._ply_marker_use_colors = True
@@ -146,3 +149,102 @@ def test_old_uncolored_ply_is_still_a_triangle_mesh(world, colored_ply):
     marker, mode = world._build_ply_marker(path, 0, prefer_mesh=True)
     assert mode == 'triangle_list' and marker.colors == []
     assert len(marker.points) == 3 * len(mesh.triangles)
+
+
+def test_scan_restore_reuses_geometry_after_field_preview(world, colored_ply, tmp_path):
+    path, mesh = colored_ply
+    field_path = tmp_path / 'field.ply'
+    cloud = o3d.geometry.PointCloud(mesh.vertices)
+    cloud.colors = mesh.vertex_colors
+    assert o3d.io.write_point_cloud(str(field_path), cloud)
+    world._mesh_accumulate = True
+    world._mesh_next_marker_id = 0
+    world._mesh_accumulate_max_markers = 2
+    world.get_clock = Mock(return_value=NS(now=lambda: NS(to_msg=lambda: NS(sec=1))))
+    world._build_ply_marker = Mock(wraps=world._build_ply_marker)
+    world._stage_mesh_file = Mock(wraps=world._stage_mesh_file)
+
+    world._publish_mesh(path, 'mesh')
+    first = world._mesh_pub.publish.call_args.args[0]
+    world._publish_mesh(field_path, 'ply')
+    world.get_clock = Mock(return_value=NS(now=lambda: NS(to_msg=lambda: NS(sec=2))))
+    world._publish_mesh(path, 'mesh')
+    restored = world._mesh_pub.publish.call_args_list[-2].args[0]
+    deleted = world._mesh_pub.publish.call_args.args[0]
+
+    assert world._build_ply_marker.call_count == world._stage_mesh_file.call_count == 2
+    assert restored is not first and restored.header is not first.header
+    assert restored.points is first.points and restored.colors is first.colors
+    assert first.id == 0 and restored.id == 2
+    assert first.header.stamp.sec == 1 and restored.header.stamp.sec == 2
+    assert deleted.action == deleted.DELETE and deleted.id == 0
+    assert world._mesh_active_marker_ids == [1, 2]
+
+
+def test_rewritten_source_invalidates_cache_even_with_same_size_and_mtime(world, colored_ply):
+    if os.name == 'nt':
+        pytest.skip('NTFS ctime is creation time; this check requires POSIX inode change time')
+    path, mesh = colored_ply
+    world._publish_mesh(path, 'mesh')
+    first = world._mesh_pub.publish.call_args.args[0]
+    previous_stat = path.stat()
+    mesh.translate([.01, 0, 0])
+    assert o3d.io.write_triangle_mesh(str(path), mesh)
+    assert path.stat().st_size == previous_stat.st_size
+    os.utime(path, ns=(previous_stat.st_atime_ns, previous_stat.st_mtime_ns))
+    world._publish_mesh(path, 'mesh')
+    updated = world._mesh_pub.publish.call_args.args[0]
+    assert updated.points is not first.points
+    assert updated.points[0].x == pytest.approx(first.points[0].x + .01)
+
+
+@pytest.mark.parametrize('attribute,value', [
+    ('_mesh_frame_id', 'world'),
+    ('_mesh_rgba', [.1, .2, .3, .5]),
+    ('_ply_marker_use_colors', False),
+    ('_ply_marker_max_triangles', 6),
+    ('_ply_marker_max_points', 4),
+    ('_ply_marker_prefer_points', False),
+    ('_ply_marker_point_size', .003),
+])
+def test_display_settings_invalidate_cache(world, colored_ply, attribute, value):
+    path, _ = colored_ply
+    world._publish_mesh(path, 'mesh')
+    first = world._mesh_pub.publish.call_args.args[0]
+    setattr(world, attribute, value)
+    world._publish_mesh(path, 'mesh')
+    assert world._mesh_pub.publish.call_args.args[0].points is not first.points
+
+
+def test_new_cycle_replaces_cached_scan_and_keeps_only_one_entry_per_kind(world, colored_ply, tmp_path):
+    path, _ = colored_ply
+    other_path = tmp_path / 'next-cycle.ply'
+    other_path.write_bytes(path.read_bytes())
+    world._publish_mesh(path, 'mesh')
+    first = world._mesh_pub.publish.call_args.args[0]
+    world._publish_mesh(path, 'ply')
+    world._publish_mesh(other_path, 'mesh')
+    assert set(world._ply_marker_cache) == {'mesh', 'ply'}
+    assert world._mesh_pub.publish.call_args.args[0].points is not first.points
+    assert world._ply_marker_cache['mesh'][0][0] == str(other_path.resolve())
+
+
+def test_async_layers_use_stable_ids_and_independent_retained_writers(world, colored_ply):
+    path, _ = colored_ply
+    world._publish_mesh(path, 'mesh', display_slot='scan')
+    world._publish_mesh(path, 'ply', display_slot='field')
+    world._publish_mesh(path, 'mesh', display_slot='scan')
+    scan = world._display_publishers['scan']
+    field = world._display_publishers['field']
+    assert scan.publish.call_count == 2
+    assert field.publish.call_count == 1  # Scan replacement leaves the field intact.
+    assert scan.publish.call_args.args[0].id == 0
+    assert field.publish.call_args.args[0].id == 1
+    assert all(call.args[0].action == 0 for pub in (scan, field) for call in pub.publish.call_args_list)
+    world._mesh_pub.publish.assert_not_called()  # No shared DELETE can replace the retained state.
+
+
+def test_superseded_mesh_never_reaches_rviz(world, colored_ply):
+    path, _ = colored_ply
+    assert not world._publish_mesh(path, 'mesh', display_slot='scan', is_current=lambda: False)
+    world._display_publishers['scan'].publish.assert_not_called()

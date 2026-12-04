@@ -1,0 +1,5 @@
+open3d==0.19.0
+potpourri3d
+python-fcl==0.7.0.11
+pycollada==0.9.3
+3dp-dds[formats,viz] @ https://github.com/ozgucbertug/3DP-DDS/archive/66161c037d0d29fbb073aaa1027d436cbe2ba5f5.zip

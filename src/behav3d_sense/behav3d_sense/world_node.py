@@ -3,10 +3,12 @@
 
 from __future__ import annotations
 
+from copy import copy
 import json
 import math
 import os
 import shutil
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
@@ -25,6 +27,7 @@ from std_srvs.srv import Trigger
 from visualization_msgs.msg import Marker
 
 from .reconstruct.service_utils import resolve_session_path
+from .latest_display_worker import LatestDisplayWorker
 
 
 class WorldNode(Node):
@@ -60,6 +63,7 @@ class WorldNode(Node):
         self.declare_parameter("ply_marker_max_triangles", 0)
         self.declare_parameter("ply_marker_prefer_points", True)
         self.declare_parameter("ply_marker_use_colors", True)
+        self.declare_parameter("visualization_async", True)
 
         self._mesh_frame_id = str(self.get_parameter("mesh_frame_id").value)
         self._mesh_topic = str(self.get_parameter("mesh_topic").value)
@@ -99,6 +103,11 @@ class WorldNode(Node):
             10,
         )
         self._mesh_pub = self.create_publisher(Marker, self._mesh_topic, qos)
+        # Each writer retains its own latest layer for late/reconnecting RViz.
+        self._display_publishers = {
+            "scan": self._mesh_pub,
+            "field": self.create_publisher(Marker, self._mesh_topic, qos),
+        }
         self._state_srv = self.create_service(Trigger, "/behav3d/get_world_state", self._handle_get_world_state)
         self._mesh_srv = self.create_service(UpdateWorldMesh, "/behav3d/update_world_mesh", self._handle_update_world_mesh)
 
@@ -107,7 +116,16 @@ class WorldNode(Node):
         self._last_mesh_path: Optional[Path] = None
         self._last_mesh_kind: str = ""
         self._mesh_staged_paths_by_kind: Dict[str, List[Path]] = {}
+        # Keep only the latest decoded scan and field preview. Restoring a scan
+        # can then reuse its geometry instead of recreating millions of messages.
+        self._ply_marker_cache: Dict[str, tuple] = {}
         self._control_paused = False
+        self._display_lock = threading.Lock()
+        self._visualization_async = bool(self.get_parameter("visualization_async").value)
+        self._display_worker = LatestDisplayWorker(
+            self._render_display_request,
+            lambda exc: self.get_logger().warn(f"[world_display] Display failed: {exc}"),
+        )
 
         period = float(self.get_parameter("poll_period_s").value)
         self._timer = self.create_timer(period, self._poll)
@@ -123,6 +141,9 @@ class WorldNode(Node):
         self.get_logger().info(f"Mesh marker topic: {self._mesh_topic} (frame={self._mesh_frame_id})")
         self.get_logger().info(f"Mesh staging dir: {self._mesh_stage_dir}")
         self.get_logger().info(f"Mesh source settle time: {self._mesh_source_settle_s:.2f}s")
+        self.get_logger().info(
+            f"RViz background display: {self._visualization_async}; latest scan and field retained independently"
+        )
         self.get_logger().info(
             "PLY marker config: "
             f"prefer_points={self._ply_marker_prefer_points} "
@@ -183,7 +204,39 @@ class WorldNode(Node):
         return res
 
     def _handle_update_world_mesh(self, req: UpdateWorldMesh.Request, res: UpdateWorldMesh.Response):
-        request_started_wall = time.time()
+        if self._visualization_async:
+            slot = "field" if req.ply_path and not req.mesh_path else "scan"
+            self._display_worker.submit(slot, (copy(req), time.time()))
+            res.success = True
+            res.message = f"Queued {slot} display; publication runs in the background"
+            res.session_dir = req.session_path
+            res.resolved_mesh_path = req.mesh_path
+            res.resolved_ply_path = req.ply_path
+            res.published_path = ""
+            res.published_kind = ""
+            return res
+        with self._display_lock:
+            return self._render_world_mesh(req, res)
+
+    def _render_display_request(self, slot, job, is_current):
+        req, received_at = job
+        with self._display_lock:
+            if not is_current():
+                return
+            res = self._render_world_mesh(
+                req, UpdateWorldMesh.Response(), display_slot=slot, is_current=is_current,
+                request_started_wall=received_at)
+        if not res.success and is_current():
+            self.get_logger().warn(f"[world_display] {res.message}")
+
+    def destroy_node(self):
+        self._display_worker.close()
+        return super().destroy_node()
+
+    def _render_world_mesh(self, req, res, *, display_slot=None, is_current=None,
+                           request_started_wall=None):
+        if request_started_wall is None:
+            request_started_wall = time.time()
         session_dir = resolve_session_path(req.session_path, bool(req.use_latest), self.captures_root)
         res.session_dir = str(session_dir)
 
@@ -222,6 +275,7 @@ class WorldNode(Node):
             candidates,
             wait_timeout_s,
             min_mtime=min_mtime,
+            is_current=is_current,
         )
 
         if selected_path is None:
@@ -237,7 +291,11 @@ class WorldNode(Node):
             res.published_kind = ""
             return res
 
-        self._publish_mesh(selected_path, selected_kind)
+        if not self._publish_mesh(selected_path, selected_kind,
+                                  display_slot=display_slot, is_current=is_current):
+            res.success = False
+            res.message = "Display update superseded"
+            return res
         res.success = True
         res.message = f"Published {selected_kind} mesh: {selected_path}"
         res.published_path = str(selected_path)
@@ -405,12 +463,15 @@ class WorldNode(Node):
         timeout_s: float,
         *,
         min_mtime: Optional[float] = None,
+        is_current=None,
     ) -> Tuple[str, Optional[Path]]:
         candidates_list = [(kind, path) for kind, path in candidates if path is not None]
         if not candidates_list:
             return "", None
 
         if timeout_s <= 0.0:
+            if is_current is not None and not is_current():
+                return "", None
             for kind, path in candidates_list:
                 if self._is_candidate_ready(path, min_mtime=min_mtime):
                     return kind, path
@@ -418,6 +479,8 @@ class WorldNode(Node):
 
         deadline = time.monotonic() + timeout_s
         while True:
+            if is_current is not None and not is_current():
+                return "", None
             for kind, path in candidates_list:
                 if self._is_candidate_ready(path, min_mtime=min_mtime):
                     return kind, path
@@ -442,36 +505,56 @@ class WorldNode(Node):
         except OSError:
             return False
 
-    def _publish_mesh(self, path: Path, kind: str) -> None:
+    def _publish_mesh(self, path: Path, kind: str, *, display_slot=None, is_current=None) -> bool:
         suffix = path.suffix.lower()
         if suffix not in (".stl", ".obj", ".ply", ".dae", ".mesh"):
             self.get_logger().warn(f"Publishing uncommon mesh extension '{suffix}' from {path}")
 
         self._refresh_mesh_accumulate_settings()
 
-        staged_path = self._stage_mesh_file(path, kind)
-        marker_id = self._reserve_marker_id()
+        marker_id = {"scan": 0, "field": 1}[display_slot] if display_slot else self._reserve_marker_id()
+        cache_slot = display_slot or kind
 
         if suffix == ".ply":
-            ply_marker, render_mode = self._build_ply_marker(
-                staged_path=staged_path, marker_id=marker_id, prefer_mesh=(kind == "mesh")
-            )
+            cache_key = self._ply_marker_cache_key(path, kind)
+            cached = self._ply_marker_cache.get(cache_slot)
+            cache_hit = cached is not None and cached[0] == cache_key
+            if cache_hit:
+                _, template, render_mode, staged_path = cached
+                # Share immutable geometry arrays, but give each publication its
+                # own ID and header so accumulated markers remain independent.
+                ply_marker = copy(template)
+                ply_marker.header = copy(template.header)
+                ply_marker.header.stamp = self.get_clock().now().to_msg()
+                ply_marker.id = int(marker_id)
+            else:
+                # Release the previous cycle before allocating the next mesh.
+                self._ply_marker_cache.pop(cache_slot, None)
+                cached = None
+                staged_path = self._stage_mesh_file(path, kind)
+                ply_marker, render_mode = self._build_ply_marker(
+                    staged_path=staged_path, marker_id=marker_id, prefer_mesh=(kind == "mesh")
+                )
+                if ply_marker is not None and cache_key == self._ply_marker_cache_key(path, kind):
+                    self._ply_marker_cache[cache_slot] = (cache_key, ply_marker, render_mode, staged_path)
             if ply_marker is not None:
-                self._mesh_pub.publish(ply_marker)
-                if self._mesh_accumulate:
-                    self._mesh_active_marker_ids.append(int(marker_id))
-                    self._trim_accumulated_markers()
+                if is_current is not None and not is_current():
+                    return False
+                self._emit_display_marker(ply_marker, display_slot)
                 self._last_mesh_path = path.resolve()
                 self._last_mesh_kind = kind
                 self.get_logger().info(
                     f"Published world mesh ({kind}/{render_mode}): "
-                    f"source={path.resolve()} staged={staged_path}"
+                    f"source={path.resolve()} staged={staged_path} cached={cache_hit}"
                 )
-                return
+                return True
 
             self.get_logger().warn(
                 f"PLY marker decode failed for {staged_path}; falling back to MESH_RESOURCE."
             )
+        else:
+            self._ply_marker_cache.pop(cache_slot, None)
+            staged_path = self._stage_mesh_file(path, kind)
 
         marker = Marker()
         marker.header.frame_id = self._mesh_frame_id
@@ -494,14 +577,35 @@ class WorldNode(Node):
         marker.color.b = float(self._mesh_rgba[2])
         marker.color.a = float(self._mesh_rgba[3])
 
-        self._mesh_pub.publish(marker)
-        if self._mesh_accumulate:
-            self._mesh_active_marker_ids.append(int(marker_id))
-            self._trim_accumulated_markers()
+        if is_current is not None and not is_current():
+            return False
+        self._emit_display_marker(marker, display_slot)
         self._last_mesh_path = path.resolve()
         self._last_mesh_kind = kind
         self.get_logger().info(
             f"Published world mesh ({kind}): source={path.resolve()} staged={staged_path}"
+        )
+        return True
+
+    def _emit_display_marker(self, marker, slot):
+        if slot is not None:
+            self._display_publishers[slot].publish(marker)
+            return
+        self._mesh_pub.publish(marker)
+        if self._mesh_accumulate:
+            self._mesh_active_marker_ids.append(int(marker.id))
+            self._trim_accumulated_markers()
+
+    def _ply_marker_cache_key(self, path: Path, kind: str) -> tuple:
+        source = path.resolve()
+        stat = source.stat()
+        return (
+            str(source), stat.st_dev, stat.st_ino, stat.st_size,
+            stat.st_mtime_ns, stat.st_ctime_ns, kind,
+            self._mesh_frame_id, self._mesh_ns, tuple(self._mesh_rgba),
+            self._ply_marker_prefer_points, self._ply_marker_use_colors,
+            self._ply_marker_point_size, self._ply_marker_max_points,
+            self._ply_marker_max_triangles,
         )
 
     def _reserve_marker_id(self) -> int:

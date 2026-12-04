@@ -1,5 +1,11 @@
 # IAARC insertion events
 
+The geometry-representation normal, fault and periodic-fault loops also reuse
+this detector. Their optional `candidate_orientation_automatic_trigger`
+connects the same-scan flag to the shared orient-field generator. See
+[Conditional orient-field refresh](IAARC_ORIENTATION_TRIGGER.md) for configuration
+and update/hold semantics. The older v2 sequence keeps its existing behavior.
+
 The v2 field print loop evaluates each completed TSDF reconstruction when
 `insertion_detection_enabled` is true in
 `print_field_oriented_sequence_config.yaml`. The ROS insertion tracker uses the

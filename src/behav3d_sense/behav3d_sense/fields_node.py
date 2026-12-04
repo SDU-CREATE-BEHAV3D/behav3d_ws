@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import copy
+from dataclasses import replace
+import json
 from pathlib import Path
 from typing import Iterable, List, Optional
 
@@ -11,6 +13,9 @@ import numpy as np
 import open3d as o3d
 import rclpy
 from rclpy.node import Node
+from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from std_msgs.msg import String
+from .orientation_trigger import OrientationUpdateTrigger, STATE_TOPIC
 
 try:
     from behav3d_interfaces.srv import GeneratePrintCandidates, InitFieldFromScan
@@ -32,23 +37,22 @@ try:
     from behav3d_py.scalar_field.lib_scalar.extract_phi_contour import extract_phi_contour
     from behav3d_py.scalar_field.lib_scalar.extruder_collision import (
         DEFAULT_EXTRUDER_MESH,
-        ExtruderCollisionChecker,
-        rotate_about_world_z,
     )
-    from behav3d_py.scalar_field.lib_scalar.generate_print_points import generate_print_points
+    from behav3d_py.scalar_field.lib_scalar.target_pipeline import TargetPipeline
+    from behav3d_py.scalar_field.lib_scalar.target_settings import TargetSettings
+    from behav3d_py.scalar_field.lib_scalar.loop_simulation import ContourStage
+    from behav3d_py.scalar_field.lib_scalar.tool_geometry import ToolGeometry, file_hash
+    from behav3d_py.scalar_field.lib_scalar.batch_diagnostics import shortfall_message
     from behav3d_py.scalar_field.lib_scalar.geometry import (
         load_triangle_mesh_arrays,
     )
     from behav3d_py.scalar_field.lib_scalar.loop_simulation import position_field_with_attempts
     from behav3d_py.scalar_field.lib_scalar.print_targets import (
-        build_candidate_segment_targets,
-        offset_line_target_starts,
         resolve_target_output_mode,
         write_fixed_z_targets_yaml,
         write_line_targets_yaml,
         write_point_targets_yaml,
     )
-    from behav3d_py.scalar_field.lib_scalar.target_rules import apply_secondary_target_rules
     from behav3d_py.scalar_field.lib_scalar.viz import make_line_set, make_point_cloud, yellow_to_red_colors
 
     _SCALAR_IMPORT_ERROR = None
@@ -62,18 +66,12 @@ except Exception as exc:  # pragma: no cover
     scale_requested_volume_mm3 = None
     extract_phi_contour = None
     DEFAULT_EXTRUDER_MESH = None
-    ExtruderCollisionChecker = None
-    rotate_about_world_z = None
-    generate_print_points = None
     load_triangle_mesh_arrays = None
     position_field_with_attempts = None
-    build_candidate_segment_targets = None
-    offset_line_target_starts = None
     resolve_target_output_mode = None
     write_fixed_z_targets_yaml = None
     write_line_targets_yaml = None
     write_point_targets_yaml = None
-    apply_secondary_target_rules = None
     make_line_set = None
     make_point_cloud = None
     yellow_to_red_colors = None
@@ -218,6 +216,31 @@ class FieldsNode(Node):
             "collision_extruder_mesh_path",
             str(DEFAULT_EXTRUDER_MESH or ""),
         )
+        # Generation controls are reloaded by the orchestrator before each cycle.
+        # Negative separation means inherit the legacy request separation; zero is explicit.
+        self.declare_parameter("candidate_source_spacing_mm", 3.0)
+        self.declare_parameter("candidate_source_separation_mm", -1.0)
+        self.declare_parameter("candidate_endpoint_separation_mm", -1.0)
+        self.declare_parameter("candidate_normal_continuity", True)
+        self.declare_parameter("candidate_orientation_heat_t", 2000.0)
+        self.declare_parameter("candidate_orientation_smoothing", 8)
+        self.declare_parameter("candidate_orientation_field_displacement", True)
+        self.declare_parameter("candidate_orientation_auto_update", False)
+        self.declare_parameter("candidate_orientation_automatic_trigger", False)
+        self.declare_parameter("candidate_orientation_update_id", 0)
+        self.declare_parameter("collision_angle_step_deg", 5.0)
+        self.declare_parameter("collision_max_angle_deg", 30.0)
+        self.declare_parameter("collision_retry_neighbors", False)
+        self.declare_parameter("collision_neighbors_per_side", 2)
+        self.declare_parameter("collision_workcell_xacro_path", "")
+        self._target_pipeline = TargetPipeline() if _SCALAR_IMPORT_ERROR is None else None
+        self._target_pipeline_scope = None
+        self._orientation_update_id = None
+        self._orientation_trigger = OrientationUpdateTrigger()
+        self._insertion_subscription = self.create_subscription(
+            String, STATE_TOPIC, self._handle_insertion_state,
+            QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
+                       durability=DurabilityPolicy.TRANSIENT_LOCAL))
         self.declare_parameter("target_output_mode", "auto")
         self.declare_parameter("walk_distance_mm", 12.0)
         self.declare_parameter("walk_step_mm", 1.0)
@@ -247,6 +270,12 @@ class FieldsNode(Node):
         self.get_logger().info(
             "Fields node ready: /behav3d/init_field_from_scan, /behav3d/generate_print_candidates"
         )
+
+    def _handle_insertion_state(self, msg):
+        try:
+            self._orientation_trigger.observe(msg.data)
+        except (ValueError, OSError) as exc:
+            self.get_logger().warn(f"Ignored invalid insertion orientation state: {exc}")
 
     def _handle_init_field_from_scan(
         self,
@@ -619,10 +648,10 @@ class FieldsNode(Node):
             candidate_mode = str(req.candidate_mode).strip().lower()
             if not candidate_mode:
                 candidate_mode = str(self.get_parameter("candidate_mode_default").value).strip().lower() or "z_lift"
-            if candidate_mode not in ("z_lift", "gradient_lift", "gradient_walk"):
+            if candidate_mode not in ("z_lift", "gradient_lift", "gradient_walk", "contour_heat_lift"):
                 raise ValueError(
                     f"Unsupported candidate_mode: '{candidate_mode}'. "
-                    "Use 'z_lift', 'gradient_lift', or 'gradient_walk'."
+                    "Use 'z_lift', 'gradient_lift', 'gradient_walk', or 'contour_heat_lift'."
                 )
 
             target_output_mode = resolve_target_output_mode(
@@ -631,17 +660,17 @@ class FieldsNode(Node):
             )
             if (
                 target_output_mode == "segments"
-                and candidate_mode not in ("gradient_lift", "gradient_walk")
+                and candidate_mode not in ("gradient_lift", "gradient_walk", "contour_heat_lift")
             ):
                 raise ValueError(
                     "Segment target output requires candidate_mode "
-                    "'gradient_lift' or 'gradient_walk'."
+                    "'gradient_lift', 'gradient_walk', or 'contour_heat_lift'."
                 )
 
             orient_with_tangent = bool(req.orient_with_tangent)
             if not orient_with_tangent:
                 orient_with_tangent = bool(self.get_parameter("orient_with_tangent_default").value)
-            if candidate_mode == "gradient_walk":
+            if candidate_mode in ("gradient_walk", "contour_heat_lift"):
                 orient_with_tangent = True
 
             tangent_sign = float(req.tangent_sign)
@@ -688,215 +717,107 @@ class FieldsNode(Node):
                 )
 
             use_collision = bool(self.get_parameter("use_collision").value)
-            collision_validator = None
-            collision_exclusion_radius_m = 0.0
+            def value(name):
+                return self.get_parameter(name).value
+            source_separation = float(value("candidate_source_separation_mm"))
+            endpoint_separation = float(value("candidate_endpoint_separation_mm"))
+            if source_separation < 0:
+                source_separation = bead_separation_mm_used
+            if endpoint_separation < 0:
+                endpoint_separation = bead_separation_mm_used
+            settings = TargetSettings(mode=candidate_mode, count=beads_per_step_used,
+                source_spacing_mm=float(value("candidate_source_spacing_mm")),
+                source_separation_mm=source_separation, endpoint_separation_mm=endpoint_separation,
+                clearance_mm=clearance_used * 1000.,
+                height_mm=bead_height_mm_used, width_mm=fixed_bead_width_mm, width_mode=width_mode,
+                width_min_mm=width_min_mm if width_mode == "field" else 20.,
+                width_max_mm=width_max_mm if width_mode == "field" else 40.,
+                overlap_mm=bead_overlap_mm_used, tangent_sign=tangent_sign,
+                walk_distance_mm=walk_distance_mm_used, walk_step_mm=walk_step_mm_used,
+                walk_max_steps=walk_max_steps_used, walk_start_fraction=walk_start_fraction_used,
+                clamp_to_cone=clamp_to_cone, cone_deg=cone_max_tilt_deg,
+                normal_continuity=bool(value("candidate_normal_continuity")),
+                orient_with_tangent=orient_with_tangent, fixed_z_dir=(targets_zx, targets_zy, targets_zz),
+                segment_start_offset_mm=segment_start_offset_mm if target_output_mode == "segments" else 0.,
+                orientation_heat_t=float(value("candidate_orientation_heat_t")),
+                orientation_smoothing=int(value("candidate_orientation_smoothing")),
+                orientation_field_displacement=bool(value("candidate_orientation_field_displacement")),
+                orientation_auto_update=bool(value("candidate_orientation_auto_update")),
+                collision_enabled=use_collision, collision_clearance_mm=float(value("collision_threshold_mm")),
+                collision_angle_step_deg=float(value("collision_angle_step_deg")),
+                collision_max_angle_deg=float(value("collision_max_angle_deg")),
+                collision_retry_neighbors=bool(value("collision_retry_neighbors")),
+                collision_neighbors_per_side=int(value("collision_neighbors_per_side")))
+            settings.validate()
+            goal_key = file_hash(field_state_path)
+            scope = (str(session_dir), goal_key)
+            if self._target_pipeline_scope != scope:
+                self._target_pipeline = TargetPipeline()
+                self._target_pipeline_scope = scope
+                self._orientation_update_id = None
+                self._orientation_trigger.reset()
+            update_id = int(value("candidate_orientation_update_id"))
+            refresh = self._orientation_update_id != update_id
+            trigger = None
+            if candidate_mode == "contour_heat_lift" and bool(value("candidate_orientation_automatic_trigger")):
+                trigger = self._orientation_trigger.decision(scan_paths)
+                # Conditional triggering supersedes unconditional per-cycle updates.
+                # Explicit manual updates and first-use/goal resets remain available.
+                settings = replace(settings, orientation_auto_update=False)
+                refresh = refresh or trigger["refresh"]
+            tool = None
             if use_collision:
-                collision_exclusion_radius_mm = float(
-                    self.get_parameter("collision_exclusion_radius_mm").value
-                )
-                collision_threshold_mm = float(
-                    self.get_parameter("collision_threshold_mm").value
-                )
-                collision_samples = int(
-                    self.get_parameter("collision_samples_per_segment").value
-                )
-                collision_tcp_exclusion_radius_mm = float(
-                    self.get_parameter("collision_tcp_exclusion_radius_mm").value
-                )
-                if (
-                    not np.isfinite(collision_exclusion_radius_mm)
-                    or collision_exclusion_radius_mm < 0.0
-                ):
-                    raise ValueError(
-                        "collision_exclusion_radius_mm must be finite and >= 0, "
-                        f"got {collision_exclusion_radius_mm}"
-                    )
-                if not np.isfinite(collision_threshold_mm) or collision_threshold_mm < 0.0:
-                    raise ValueError(
-                        "collision_threshold_mm must be finite and >= 0, "
-                        f"got {collision_threshold_mm}"
-                    )
-                if collision_samples < 1:
-                    raise ValueError(
-                        "collision_samples_per_segment must be >= 1, "
-                        f"got {collision_samples}"
-                    )
-                if (
-                    not np.isfinite(collision_tcp_exclusion_radius_mm)
-                    or collision_tcp_exclusion_radius_mm < 0.0
-                ):
-                    raise ValueError(
-                        "collision_tcp_exclusion_radius_mm must be finite and >= 0, "
-                        f"got {collision_tcp_exclusion_radius_mm}"
-                    )
-
-                extruder_mesh_raw = str(
-                    self.get_parameter("collision_extruder_mesh_path").value
-                ).strip()
-                extruder_mesh_path = _resolve_input_path(
-                    extruder_mesh_raw,
-                    session_dir,
-                    self._captures_root,
-                )
-                if extruder_mesh_path is None or not extruder_mesh_path.is_file():
-                    raise FileNotFoundError(
-                        "Collision extruder mesh not found: "
-                        f"{extruder_mesh_raw or extruder_mesh_path}"
-                    )
-                checker = ExtruderCollisionChecker.from_open3d_mesh(
-                    scan_mesh,
-                    extruder_mesh_path=extruder_mesh_path,
-                    threshold_mm=collision_threshold_mm,
-                    tcp_exclusion_radius_mm=collision_tcp_exclusion_radius_mm,
-                    target_yaw_deg=target_base_to_world_yaw_deg,
-                )
-                collision_exclusion_radius_m = 1e-3 * collision_exclusion_radius_mm
-
-                def _collision_validator(
-                    source_point: np.ndarray,
-                    endpoint: np.ndarray,
-                    provisional_start: np.ndarray,
-                    polyline_index: int,
-                ) -> bool:
-                    provisional_targets = build_candidate_segment_targets(
-                        candidate_points=np.asarray(endpoint, dtype=np.float64).reshape(1, 3),
-                        segment_start_points=np.asarray(
-                            provisional_start,
-                            dtype=np.float64,
-                        ).reshape(1, 3),
-                        candidate_mode=candidate_mode,
-                        field_vertices_world=pose.field_vertices_world,
-                        field_faces=field_faces,
-                        field_scalar=heat_norm,
-                        tangent_sign=float(tangent_sign),
-                        clamp_to_cone=bool(clamp_to_cone),
-                        cone_max_tilt_deg=float(cone_max_tilt_deg),
-                        orient_with_tangent=bool(orient_with_tangent),
-                        fixed_z_dir=(targets_zx, targets_zy, targets_zz),
-                    )
-                    if (
-                        target_output_mode == "segments"
-                        and candidate_mode == "gradient_lift"
-                    ):
-                        provisional_targets = offset_line_target_starts(
-                            provisional_targets,
-                            1e-3 * segment_start_offset_mm,
-                        )
-
-                    if target_output_mode == "segments":
-                        start = provisional_targets.start_points[0]
-                        end = provisional_targets.end_points[0]
-                        start_z = provisional_targets.start_z_dirs[0]
-                        end_z = provisional_targets.end_z_dirs[0]
-                        samples = collision_samples
-                    else:
-                        start = provisional_targets.end_points[0]
-                        end = start
-                        start_z = provisional_targets.end_z_dirs[0]
-                        end_z = start_z
-                        samples = 1
-
-                    result = checker.check_segment(
-                        start=rotate_about_world_z(
-                            np.asarray(start).reshape(1, 3),
-                            target_base_to_world_yaw_deg,
-                        )[0],
-                        end=rotate_about_world_z(
-                            np.asarray(end).reshape(1, 3),
-                            target_base_to_world_yaw_deg,
-                        )[0],
-                        start_z=rotate_about_world_z(
-                            np.asarray(start_z).reshape(1, 3),
-                            target_base_to_world_yaw_deg,
-                        )[0],
-                        end_z=rotate_about_world_z(
-                            np.asarray(end_z).reshape(1, 3),
-                            target_base_to_world_yaw_deg,
-                        )[0],
-                        samples=samples,
-                    )
-                    if result.collides:
-                        self.get_logger().info(
-                            "Collision filter rejected candidate: "
-                            f"polyline_index={polyline_index} "
-                            f"min_distance_mm={result.min_distance_mm:.3f} "
-                            f"sample_alpha={result.alpha} "
-                            f"source={np.asarray(source_point).tolist()}"
-                        )
-                    return not result.collides
-
-                collision_validator = _collision_validator
-
-            candidates = generate_print_points(
-                polyline_points=contour_points,
-                polyline_lines=contour_lines,
-                field_vertices_world=pose.field_vertices_world,
-                field_scalar=heat_norm,
-                count=beads_per_step_used,
-                min_spacing=1e-3 * bead_separation_mm_used,
-                point_valid_mask=None,
-                extra_points=None,
-                candidate_mode=candidate_mode,
-                lift_height=1e-3 * bead_height_mm_used,
-                field_faces=field_faces,
-                walk_distance=1e-3 * walk_distance_mm_used,
-                walk_step=1e-3 * walk_step_mm_used,
-                walk_max_steps=walk_max_steps_used,
-                walk_tangent_sign=tangent_sign,
-                walk_start_fraction=walk_start_fraction_used,
-                clamp_to_cone=clamp_to_cone,
-                cone_max_tilt_deg=cone_max_tilt_deg,
-                agent_phi_scalar=pose.phi,
-                field_bead_widths=field_bead_widths_m,
-                bead_overlap=1e-3 * bead_overlap_mm_used,
-                candidate_validator=collision_validator,
-                validator_rejection_radius=collision_exclusion_radius_m,
-            )
-            candidate_points = candidates.points
-            candidate_bead_widths_m = (
-                None
-                if candidates.bead_widths is None
-                else np.asarray(candidates.bead_widths, dtype=np.float64)
-            )
-
-            line_targets = build_candidate_segment_targets(
-                candidate_points=np.asarray(candidate_points, dtype=np.float64),
-                segment_start_points=np.asarray(candidates.segment_start_points, dtype=np.float64),
-                candidate_mode=candidate_mode,
-                field_vertices_world=pose.field_vertices_world,
-                field_faces=field_faces,
-                field_scalar=heat_norm,
-                tangent_sign=float(tangent_sign),
-                clamp_to_cone=bool(clamp_to_cone),
-                cone_max_tilt_deg=float(cone_max_tilt_deg),
-                orient_with_tangent=bool(orient_with_tangent),
-                fixed_z_dir=(targets_zx, targets_zy, targets_zz),
-            )
-            if (
-                target_output_mode == "segments"
-                and candidate_mode == "gradient_lift"
-            ):
-                line_targets = offset_line_target_starts(
-                    line_targets,
-                    1e-3 * segment_start_offset_mm,
-                )
-
-            line_targets, secondary_stats = apply_secondary_target_rules(
-                line_targets,
-                candidate_mode=candidate_mode,
-                bead_height_m=1e-3 * bead_height_mm_used,
-                bead_separation_m=1e-3 * bead_separation_mm_used,
-                normal_continuity_rule=True,
-                bead_widths_m=candidate_bead_widths_m,
-                bead_overlap_m=1e-3 * bead_overlap_mm_used,
-            )
+                mesh_path = _resolve_input_path(str(value("collision_extruder_mesh_path")), session_dir, self._captures_root)
+                if mesh_path is None or not mesh_path.is_file():
+                    raise FileNotFoundError("Collision tool mesh not found")
+                xacro_raw = str(value("collision_workcell_xacro_path")).strip()
+                xacro = (_resolve_input_path(xacro_raw, session_dir, self._captures_root) if xacro_raw else
+                         mesh_path.parent.parent / "urdf/workcell_macro.xacro")
+                tool = ToolGeometry.load(xacro, mesh_path, pose_frame_yaw_deg=target_base_to_world_yaw_deg)
+            out_dir = _resolve_output_dir(req.output_dir, session_dir, self._captures_root,
+                default_value=str(value("default_cycle_output_dir")))
+            contour_stage = ContourStage(contour_points, contour_lines, np.empty((0, 3)),
+                np.empty((0, 2), np.int32), 0.012, np.zeros(0, bool))
+            batch = self._target_pipeline.generate(pose, contour_stage, field_faces, heat_norm, settings,
+                goal_key=goal_key, cycle=str(out_dir.resolve()), field_widths=field_bead_widths_m,
+                refresh_orientation=refresh, tool=tool, scan_mesh=scan_mesh)
+            # A request outside field mode must not consume a pending manual update.
+            if candidate_mode == "contour_heat_lift":
+                self._orientation_update_id = update_id
+                if trigger is not None:
+                    self._orientation_trigger.consume(trigger)
+                    batch.metadata["orientation_trigger"] = {key: val for key, val in trigger.items() if key != "token"}
+                    if trigger["refresh"]:
+                        self.get_logger().info(f"Orient field refreshed by insertion state: scan='{trigger['scan_mesh']}'")
+            line_targets = batch.targets
+            candidates = batch.candidates
+            secondary_stats = batch.rules
             normal_replaced = int(secondary_stats["normal_continuity_replaced"])
             endpoint_removed = int(secondary_stats["endpoint_spacing_removed"])
-            kept_indices = np.asarray(
-                secondary_stats["kept_indices"], dtype=np.int32
-            )
-            if candidate_bead_widths_m is not None:
-                candidate_bead_widths_m = candidate_bead_widths_m[kept_indices]
+            candidate_bead_widths_m = batch.bead_widths_m if width_mode == "field" else None
+            summary = shortfall_message(batch.rules["batch_accounting"])
+            if summary:
+                self.get_logger().info(summary)
+            if use_collision:
+                stats = batch.rules["collision"]
+                self.get_logger().info(
+                    f"Collision checking: checked={stats['checked']} rotated={stats['rotated']} "
+                    f"blocked={stats['rejected']} neighbor_recovered={stats.get('neighbor_recovered', 0)}")
+            out_dir.mkdir(parents=True, exist_ok=True)
+            (out_dir / "generation.json").write_text(json.dumps({
+                "pipeline": "lib_scalar.target_pipeline", "settings": settings.__dict__,
+                "inputs": batch.metadata, "timings": batch.timings,
+            }, indent=2, allow_nan=False), encoding="utf-8")
+            if batch.orientation_field is not None:
+                # Persist the held field once; repeated cycles reference that immutable input.
+                inputs = session_dir / "field_loop/inputs"
+                inputs.mkdir(parents=True, exist_ok=True)
+                metadata = self._target_pipeline.held_orientation_metadata
+                snapshot = inputs / f"orientation-{metadata['field_version']}.npz"
+                if not snapshot.exists():
+                    field = batch.orientation_field
+                    np.savez_compressed(snapshot, heat=field.heat, raw=field.raw, vectors=field.vectors,
+                        seeds=field.seeds, active=field.active, metadata=np.array(json.dumps(metadata)))
             candidate_points = np.asarray(line_targets.end_points, dtype=np.float64)
             candidate_volumes_mm3 = None
             if candidate_bead_widths_m is not None:
@@ -913,7 +834,7 @@ class FieldsNode(Node):
                 f"{float(width_max_mm):.3f}) "
                 f"width_field='{resolved_width_field_path}'"
                 if width_mode == "field"
-                else f"endpoint_min_distance_mm={bead_separation_mm_used:.3f}"
+                else f"source_separation_mm={source_separation:.3f} endpoint_min_distance_mm={endpoint_separation:.3f}"
             )
             self.get_logger().info(
                 "Secondary target rules applied: "
@@ -922,15 +843,6 @@ class FieldsNode(Node):
                 f"width_mode={width_mode} "
                 f"{width_detail}"
             )
-            if use_collision:
-                self.get_logger().info(
-                    "Collision candidate filter applied: "
-                    f"rejected={candidates.rejected_by_validator} "
-                    f"accepted_before_secondary={candidates.points.shape[0]} "
-                    f"final={line_targets.count} "
-                    f"exclusion_radius_mm={1e3 * collision_exclusion_radius_m:.3f}"
-                )
-
             out_dir = _resolve_output_dir(
                 req.output_dir,
                 session_dir,

@@ -573,6 +573,35 @@ class CameraCommands:
 
         fut.add_done_callback(_on_resp)
 
+    def request_world_mesh_display(self, *, session_path, mesh_path="", ply_path="",
+                                   prefer="mesh", wait_timeout_s=45.0):
+        """Request display without joining the motion queue or waiting for RViz."""
+        log = self._node.get_logger()
+        try:
+            if not self._world_mesh_cli.service_is_ready():
+                raise RuntimeError("update_world_mesh service not available")
+            req = UpdateWorldMesh.Request()
+            req.session_path = str(session_path)
+            req.use_latest = not bool(req.session_path)
+            req.mesh_path, req.ply_path = str(mesh_path), str(ply_path)
+            req.prefer = str(prefer)
+            req.wait_timeout_s = max(0.0, float(wait_timeout_s))
+            future = self._world_mesh_cli.call_async(req)
+
+            def done(result):
+                try:
+                    response = result.result()
+                    if not response.success:
+                        log.warn(f"[world_display] {response.message}")
+                except Exception as exc:
+                    log.warn(f"[world_display] Request failed: {exc}")
+
+            future.add_done_callback(done)
+            return {"ok": True, "stage": "display_requested"}
+        except Exception as exc:
+            log.warn(f"[world_display] Display skipped: {exc}")
+            return {"ok": False, "stage": "display_skipped", "error": str(exc)}
+
     def _handle_update_world_mesh(self, payload: Dict[str, Any], cmd: Command) -> None:
         if not self._world_mesh_cli.wait_for_service(timeout_sec=3.0):
             cmd.finish_flag(ok=False, phase="exec", error="update_world_mesh service not available")

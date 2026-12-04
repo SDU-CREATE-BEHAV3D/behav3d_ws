@@ -7,6 +7,13 @@ setup(
     version='0.0.1',
     packages=find_packages(include=[package_name, f'{package_name}.*']),
     install_requires=['setuptools'],
+    extras_require={
+        'targets': [
+            'numpy>=1.26', 'scipy>=1.10', 'open3d==0.19.0',
+            'potpourri3d>=1.4,<2', 'trimesh>=4',
+            'python-fcl==0.7.0.11', 'pycollada==0.9.3',
+        ],
+    },
     zip_safe=True,
     maintainer='Özgüç Bertuğ Çapunaman',
     maintainer_email='ozca@iti.sdu.dk',
