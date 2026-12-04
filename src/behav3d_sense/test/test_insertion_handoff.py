@@ -178,7 +178,13 @@ def test_trimmed_tracker_writes_split_meshes_on_events_and_active_geometry_each_
     }
 
 
-def test_front_clears_after_overprinting_and_stays_clear_when_white_side_reappears(tmp_path):
+@pytest.mark.parametrize(
+    ("cover_depth", "clearance_evidence"),
+    [(0.04, "surface_area"), (0.012, "crown_strip")],
+)
+def test_front_clears_after_overprinting_and_stays_clear_when_white_side_reappears(
+    tmp_path, cover_depth, clearance_evidence,
+):
     wall = _surface((0.20, 0.05, 0.08), (0.0, 0.0, 0.0))
     frame = _surface((0.12, 0.04, 0.03), (0.22, 0.0, 0.06))
     faces = np.asarray(frame.vertices)[np.asarray(frame.triangles)]
@@ -193,7 +199,12 @@ def test_front_clears_after_overprinting_and_stays_clear_when_white_side_reappea
     wall.paint_uniform_color(clay_colour)
     frame.paint_uniform_color(clay_colour)
     partial = _surface((0.04, 0.04, 0.015), (0.22, 0.0, 0.09)).paint_uniform_color(clay_colour)
-    cover = _surface((0.12, 0.04, 0.015), (0.22, 0.0, 0.09)).paint_uniform_color(clay_colour)
+    split_cover = (
+        _surface((0.05, 0.012, 0.015), (0.22, 0.01, 0.09))
+        + _surface((0.05, 0.012, 0.015), (0.29, 0.01, 0.09))
+    ).paint_uniform_color(clay_colour)
+    cover_offset = (0.22, (0.04 - cover_depth) / 2, 0.09)
+    cover = _surface((0.12, cover_depth, 0.015), cover_offset).paint_uniform_color(clay_colour)
     other_frame = _surface((0.12, 0.04, 0.03), (0.22, 0.12, 0.06)).paint_uniform_color(clay_colour)
     no_print = np.empty((0, 2, 3))
     deposit = np.array([[[0.22, 0.02, 0.09], [0.34, 0.02, 0.09]]])
@@ -203,6 +214,7 @@ def test_front_clears_after_overprinting_and_stays_clear_when_white_side_reappea
         (wall + frame, no_print, [1], True),
         (wall, no_print, [1], False),
         (wall + frame + partial, deposit, [1], False),
+        (wall + frame + split_cover, deposit, [1], False),
         (wall + cover, deposit, [], False),
         (wall + cover + white_side, no_print, [], False),
         (wall + cover + white_side + other_frame, no_print, [2], True),
@@ -218,6 +230,8 @@ def test_front_clears_after_overprinting_and_stays_clear_when_white_side_reappea
         assert report["orientation_update_active"] is bool(active_ids)
         assert report["insertion_detected"] is event
         assert (destination / "active_insert.ply").exists() is bool(active_ids)
+        if cycle >= 5:
+            assert report["insert_fronts"][0]["clearance_evidence"] == clearance_evidence
 
 
 def test_trimmed_tracker_requests_table_before_establishing_baseline(tmp_path):

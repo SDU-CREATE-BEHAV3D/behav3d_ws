@@ -43,13 +43,19 @@ field. Pair it with `scan_mesh` from the same cycle and
 continues to identify a newly registered insertion.
 
 A registered component stays active through partial coverage and missing
-views. The tracker samples the upper 20 mm of its measured geometry in the
-robot's vertical direction. It clears the component on the first scan with
-measured clay at least 7 mm above 85% of those vertical sample positions.
-This threshold is evidence from the visible reconstruction. Components
-with too little upper surface to sample stay active. Later fragments within
-the registered component's bounds are associated with that component, even
-after it clears. A separate component can activate independently.
+views. The tracker takes vertical samples over the upper 20 mm of its
+measured geometry. Clay at least 7 mm above a sample is evidence of
+overprinting. The component clears when clay covers at least 85% of those
+positions or forms a connected strip crossing the entire measured crown
+along the head. The strip must be at least two adjacent samples wide across
+the head. This lets the flag clear once the print has passed over the head
+while lower or side surfaces remain visible.
+
+The cycle report gives the sampled area fraction, the continuous crown span,
+and which condition cleared the flag. Sparse upper surfaces remain active
+when the scan cannot establish coverage. Later fragments within the
+registered bounds are associated with that component after it clears.
+A separate component can activate independently.
 
 `last_insert_report` points to the most recent event. The full TSDF scene
 continues to feed target generation and RViz, where the world mesh marker
