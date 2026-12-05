@@ -61,6 +61,10 @@ class DisplayOptions:
     target_show_starts: bool = False
     target_show_endpoints: bool = True
     light_intensity: float = 1.2
+    lighting_style: str = "Studio"
+    background_color: str = "#fafafa"
+    environment_color: str = "#d6d5d0"
+    environment_ambient: float = 0.0
     key_light_intensity: float = 0.85
     fill_light_intensity: float = 0.36
     rim_light_intensity: float = 0.18
@@ -78,6 +82,7 @@ class DisplayOptions:
     ssao_radius_mm: float = 12.0
     ssao_bias_mm: float = 0.4
     ssao_kernel_size: int = 64
+    ssao_strength: float = 1.0
     layers: dict = field(default_factory=lambda: {
         "goal": True, "goal_edges": True, "environment": True,
         "deposits": True, "bead_edges": True, "contour": True,

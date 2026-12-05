@@ -14,7 +14,7 @@ from pyvistaqt import QtInteractor
 from lib_scalar.viz_dds import attach_viewer, add_colored_point_cloud, add_line_segments
 from .config import Parameters, SimulationOptions, DisplayOptions
 from .session import Session
-from .appearance import configure_studio_lighting, set_contact_shading, surface_material
+from .appearance import arctic_display, configure_studio_lighting, set_contact_shading, surface_material
 from .navigation import capture_camera, configure_navigation, restore_camera
 from .telemetry import event
 from .target_frames import AXIS_COLORS, frame_glyphs, select_target_frames
@@ -165,6 +165,8 @@ class Workbench(QtWidgets.QMainWindow):
         self.parameter_defaults = options_from_dict(Parameters, saved.get("parameters", {}))
         self.simulation_defaults = options_from_dict(SimulationOptions, saved.get("simulation", {}))
         self.display_defaults = options_from_dict(DisplayOptions, saved.get("display", {}))
+        if not saved.get("display"):
+            self.display_defaults = arctic_display(self.display_defaults)
         self.startup_camera = saved.get("camera")
         self.setStyleSheet("""
             QMainWindow, QWidget { background: #f5f6f8; color: #26323e; font-size: 12px; }
@@ -206,8 +208,8 @@ class Workbench(QtWidgets.QMainWindow):
         self.status.setStyleSheet("padding: 7px; background: #e8edf3; border-radius: 4px;")
         layout.addWidget(self.status)
         self.plotter = QtInteractor(container, off_screen=off_screen, lighting="light kit")
-        self.plotter.set_background("#fafafa")
-        configure_studio_lighting(self.plotter)
+        self.plotter.set_background(self.display_defaults.background_color)
+        configure_studio_lighting(self.plotter, settings=self.display_defaults)
         self.overlay = attach_viewer(self.plotter)
         layout.addWidget(self.plotter.interactor, stretch=1)
         timeline = QtWidgets.QHBoxLayout()
@@ -557,7 +559,7 @@ class Workbench(QtWidgets.QMainWindow):
             self.edge_opacity[key] = opacity
             form.addRow(label, opacity)
         self.bead_material = QtWidgets.QComboBox()
-        self.material_colors = {"Warm white": "#f1f0e9", "Slate": "#a6b6c6", "Blue": "#73a8ce", "Graphite": "#677583"}
+        self.material_colors = {"Arctic white": "#ffffff", "Warm white": "#f1f0e9", "Slate": "#a6b6c6", "Blue": "#73a8ce", "Graphite": "#677583"}
         self.bead_material.addItems(self.material_colors)
         self.bead_material.setCurrentText(self.display_defaults.bead_material)
         self.bead_material.currentTextChanged.connect(self.material_changed)
@@ -567,6 +569,24 @@ class Workbench(QtWidgets.QMainWindow):
         self.contact_shading.setToolTip("Soft contact shading and crevice darkening. Display only; disable for lighter GPU rendering.")
         self.contact_shading.toggled.connect(self.shading_changed)
         form.addRow(self.contact_shading)
+        self.ssao_strength = QtWidgets.QDoubleSpinBox()
+        self.ssao_strength.setRange(0, 1)
+        self.ssao_strength.setSingleStep(.05)
+        self.ssao_strength.setValue(self.display_defaults.ssao_strength)
+        self.ssao_strength.setToolTip("Crevice/contact darkening strength. Does not change the bead material or geometry.")
+        self.ssao_strength.valueChanged.connect(self.contact_settings_changed)
+        form.addRow("Contact strength", self.ssao_strength)
+        self.ssao_radius = QtWidgets.QDoubleSpinBox()
+        self.ssao_radius.setRange(.1, 100)
+        self.ssao_radius.setSingleStep(1.)
+        self.ssao_radius.setValue(self.display_defaults.ssao_radius_mm)
+        self.ssao_radius.setToolTip("Neighborhood radius in millimeters for contact shading.")
+        self.ssao_radius.valueChanged.connect(self.contact_settings_changed)
+        form.addRow("Contact radius (mm)", self.ssao_radius)
+        self.arctic_button = QtWidgets.QPushButton("Apply Arctic style")
+        self.arctic_button.setToolTip("Matte white beads, upper studio lights, a white environment and soft contact shading. Hides bead edges; keeps analysis layers and camera.")
+        self.arctic_button.clicked.connect(self.apply_arctic_style)
+        form.addRow(self.arctic_button)
         set_contact_shading(self.plotter, self.display_defaults.contact_shading, self.display_defaults)
         self.camera_controls = QtWidgets.QComboBox()
         self.camera_controls.addItems(["Rhino", "VTK"])
@@ -663,6 +683,7 @@ class Workbench(QtWidgets.QMainWindow):
             collision_debug_opacity=self.collision_debug_opacity.value(),
             goal_edge_opacity=self.edge_opacity["goal_edges"].value(), bead_edge_opacity=self.edge_opacity["bead_edges"].value(),
             contact_shading=self.contact_shading.isChecked(), camera_controls=self.camera_controls.currentText(),
+            ssao_strength=self.ssao_strength.value(), ssao_radius_mm=self.ssao_radius.value(),
             target_axis_length_mm=self.target_axis_length.value(), target_axis_thickness=self.target_axis_thickness.value(),
             target_show_starts=self.target_starts.isChecked(), target_show_endpoints=self.target_endpoints.isChecked(),
             layers={key: widget.isChecked() for key, widget in self.layers.items()})
@@ -709,6 +730,7 @@ class Workbench(QtWidgets.QMainWindow):
             "goal_opacity", "goal_lighting", "domain_opacity", "light_intensity", "phantom_opacity", "collision_debug_opacity",
             "bead_material", "contact_shading", "camera_controls")]
         pairs += [(self.edge_opacity["goal_edges"], display.goal_edge_opacity),
+                  (self.ssao_strength, display.ssao_strength), (self.ssao_radius, display.ssao_radius_mm),
                   (self.edge_opacity["bead_edges"], display.bead_edge_opacity), (self.run_count, display.run_cycles),
                   (self.target_axis_length, display.target_axis_length_mm), (self.target_axis_thickness, display.target_axis_thickness),
                   (self.target_starts, display.target_show_starts), (self.target_endpoints, display.target_show_endpoints)]
@@ -1160,6 +1182,7 @@ class Workbench(QtWidgets.QMainWindow):
 
     def _static_scene(self, result):
         self.plotter.clear()
+        self.plotter.set_background(self.display_defaults.background_color)
         # PyVista clear() removes lights as well as actors. Reinstall them here.
         configure_studio_lighting(self.plotter, self.light_intensity.value(), self.display_defaults)
         set_contact_shading(self.plotter, self.contact_shading.isChecked(), self.display_defaults)
@@ -1184,7 +1207,9 @@ class Workbench(QtWidgets.QMainWindow):
 
     def _environment_scene(self, result):
         self.actors["environment"] = self.plotter.add_mesh(polydata(result["scan_vertices"], result["scan_faces"]),
-            color="#d6d5d0", smooth_shading=False, name="environment", reset_camera=False)
+            color=self.display_defaults.environment_color, ambient=self.display_defaults.environment_ambient,
+            diffuse=1. - self.display_defaults.environment_ambient,
+            smooth_shading=False, name="environment", reset_camera=False)
         self.layer_changed("environment", self.layers["environment"].isChecked())
 
     def _surface_scene(self, result):
@@ -1498,6 +1523,47 @@ class Workbench(QtWidgets.QMainWindow):
 
     def shading_changed(self, enabled):
         set_contact_shading(self.plotter, enabled, self.display_defaults)
+        self.plotter.render()
+
+    def contact_settings_changed(self, _value):
+        self.display_defaults = replace(self.display_defaults,
+            ssao_strength=self.ssao_strength.value(), ssao_radius_mm=self.ssao_radius.value())
+        self.shading_changed(self.contact_shading.isChecked())
+
+    def apply_arctic_style(self):
+        self.display_defaults = arctic_display(self.display_settings())
+        settings = self.display_defaults
+        pairs = ((self.light_intensity, settings.light_intensity),
+                 (self.bead_material, settings.bead_material),
+                 (self.contact_shading, settings.contact_shading),
+                 (self.ssao_strength, settings.ssao_strength),
+                 (self.ssao_radius, settings.ssao_radius_mm),
+                 (self.layers["bead_edges"], False))
+        blockers = [QtCore.QSignalBlocker(widget) for widget, _ in pairs]
+        for widget, value in pairs:
+            if isinstance(widget, QtWidgets.QCheckBox):
+                widget.setChecked(value)
+            elif isinstance(widget, QtWidgets.QComboBox):
+                widget.setCurrentText(value)
+            else:
+                widget.setValue(value)
+        del blockers
+        self.plotter.set_background(settings.background_color)
+        configure_studio_lighting(self.plotter, settings=settings)
+        set_contact_shading(self.plotter, settings.contact_shading, settings)
+        for key in ("deposits", "phantom"):
+            actor = self.actors.get(key)
+            if actor is not None:
+                for name, value in surface_material(settings).items():
+                    setattr(actor.prop, name, value)
+        self.material_changed(settings.bead_material)
+        environment = self.actors.get("environment")
+        if environment is not None:
+            environment.prop.color = settings.environment_color
+            environment.prop.ambient = settings.environment_ambient
+            environment.prop.diffuse = 1. - settings.environment_ambient
+        self.layer_changed("bead_edges", False)
+        self.log.appendPlainText("Arctic style applied. Use Save defaults to retain it at startup.")
         self.plotter.render()
 
     def light_intensity_changed(self, value):

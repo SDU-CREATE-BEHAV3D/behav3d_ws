@@ -443,6 +443,25 @@ physical shadow switch. Disable Contact shading separately when comparing it.
 There is no gamma/exposure control or tone-mapping stage at present; intensity
 and material coefficients adjust lighting rather than gamma correction.
 
+**Apply Arctic style** approximates a white CAD viewport: matte Arctic white
+beads, upper key/fill/rim lighting, a white background and pale environment,
+and blurred contact occlusion. It hides **Bead edges**, preserving the camera
+and other analysis layers. **Contact strength** scales occlusion from 0 to 1;
+**Contact radius (mm)** controls its spatial reach. The preset uses strength
+0.55, radius 18 mm, bias 0.5 mm and 128 samples. The VTK occlusion pass is
+refreshed when these controls change.
+
+A fresh workbench starts with Arctic when no saved display preferences exist.
+Existing local preferences take priority; use **Apply Arctic style** and
+**Save defaults** to switch them to Arctic.
+
+The preset changes display properties only. It does not smooth/move DDS
+vertices, recalculate candidates or change deposited material. It approximates
+the Arctic look with studio lights and screen-space occlusion; it does not add
+a path-traced ground-shadow renderer. **Save defaults** retains the style for
+the next launch; **Save state** retains it with that snapshot. Older states
+restore their original appearance until **Apply Arctic style** is pressed.
+
 - Editing a parameter pauses automatic execution, invalidates the old preview
   and prepares a new one after a 350 ms debounce.
 - **Preview** recalculates candidates without depositing material.
@@ -599,7 +618,7 @@ context. Manually loaded target-YAML overlays can be loaded again separately.
 - **Goal edge opacity** and **Bead edge opacity** independently control those
   overlays from 0 to 1; initial values come from `DisplayOptions`.
 - Edge visibility is independent of surface visibility, allowing wire-only views.
-- **Bead material** selects Warm white (default), Slate, Blue or Graphite.
+- **Bead material** selects Arctic white, Warm white (built-in default), Slate, Blue or Graphite.
 - Neutral key, fill and rim lighting with smooth display normals provide a
   studio appearance. **Contact shading (SSAO)** softly darkens crevices and
   contacts between beads. Its initial state comes from `DisplayOptions` and it
