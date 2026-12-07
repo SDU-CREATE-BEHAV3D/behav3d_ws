@@ -13,7 +13,7 @@ geometry_representation_scan_print_loop:
     contour_offset_estimation: true
 
     # Select one: grid_sweep, half_cylinder, half_cylinder_side_caps.
-    scan_type: half_cylinder
+    scan_type: grid_sweep
     # Common scan execution. Motion remains fixed to LIN.
     scan_vel_scale: 0.12
     scan_accel_scale: 0.12
@@ -68,14 +68,14 @@ geometry_representation_scan_print_loop:
     #   abs_scan_z = highest_generated_target_z + grid_z_off
     #   applied z_off = abs_scan_z - grid_center_z
     # Before any printed target exists, it falls back to grid_center_z + grid_z_off.
-    grid_width: 0.40
-    grid_height: 0.25
-    grid_center_x: -0.05
+    grid_width: 0.35
+    grid_height: 0.35
+    grid_center_x: -0.00
     grid_center_y: 0.83
     grid_center_z: -0.05
     grid_z_off: 0.50
-    grid_nx: 5
-    grid_ny: 3
+    grid_nx: 4
+    grid_ny: 4
     grid_row_major: false
     # Use the camera orientation at home for the entire grid.
     grid_use_tf_orientation: true
@@ -135,7 +135,7 @@ geometry_representation_scan_print_loop:
     candidate_width_mode: fixed
 
     # Common to both width modes.
-    candidate_bead_height_mm: 20.0
+    candidate_bead_height_mm: 22.0
     candidate_source_spacing_mm: 3.0  # Arc-length resampling, including endpoints.
     # Repair >60-degree start/end axis discontinuities within a lifted segment.
     # This does not smooth neighboring beads; orient-field lift normally shares one axis.
@@ -164,7 +164,7 @@ geometry_representation_scan_print_loop:
     candidate_orientation_automatic_trigger: true
     # Increment this integer to refresh the held field before the next cycle.
     # First use and goal changes always calculate a field automatically.
-    candidate_orientation_update_id: 0
+    candidate_orientation_update_id: 3
 
     # Existing gradient-walk settings, used only in gradient_walk mode.
     candidate_walk_distance_mm: 12.0
@@ -187,7 +187,7 @@ geometry_representation_scan_print_loop:
     # Whole-tool FCL checks at the bead-generating endpoint, including nozzle.
     # No TCP exclusion, endpoint-phi gate or reprojection-distance rejection.
     use_collision: true
-    collision_threshold_mm: 0.5  # Minimum surface separation; 0 = contact only.
+    collision_threshold_mm: 5.0  # Minimum surface separation; 0 = contact only.
     collision_angle_step_deg: 4.0
     collision_max_angle_deg: 40.0  # 0 disables angular recovery.
     collision_retry_neighbors: true
@@ -207,19 +207,19 @@ geometry_representation_scan_print_loop:
     # Net material steps for a fixed-width bead. Do not add retract here:
     # PrintSession sends dot_steps + post_dot_retract_steps, then retracts.
     # A target volume_mm3 overrides the fixed-step fallback for its print mode.
-    dot_steps: 1902  # Net material, approximately 23.32 mL per bead.
+    dot_steps: 17002  # Net material, approximately 23.32 mL per bead.
     # Theoretical unit calibration: 64000 steps / (pi * 50^2 mm2 * 10 mm).
     # Do not tune extrusion with this value; use candidate_volume_factor.
     extrusion_steps_per_mm3: 0.8148733086
-    dot_speed: 2800
-    dot_approach_z_offset_m: 0.1
-    dot_z_offset_m: 0.04
+    dot_speed: 2500
+    dot_approach_z_offset_m: 0.15
+    dot_z_offset_m: 0.05
     dot_pre_vel_scale: 0.30
     dot_print_vel_scale: 0.1
     dot_accel_scale: 0.1
     dot_dwell_s: 0.3
     # Compensation is automatic when both retract values are positive.
-    post_dot_retract_steps: 4000
+    post_dot_retract_steps: 6000
     post_dot_retract_speed: 6000
 
     # Sequence-gradient orientation toggle. Walk and orient-field modes require
@@ -227,7 +227,7 @@ geometry_representation_scan_print_loop:
     oriented_targets_enable: true
     oriented_tangent_sign: 1.0
     oriented_clamp_to_cone: true
-    oriented_cone_max_tilt_deg: 10.0  # Maximum tilt from +Z (cone semi-angle).
+    oriented_cone_max_tilt_deg: 30.0  # Maximum tilt from +Z (cone semi-angle).
     oriented_base_to_world_yaw_deg: 180.0
 
     # Segment print mode. Active when print_mode=segments,
