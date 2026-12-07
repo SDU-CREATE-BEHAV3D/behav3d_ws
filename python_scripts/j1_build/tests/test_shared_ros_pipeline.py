@@ -122,6 +122,19 @@ class SharedRosPipelineTests(unittest.TestCase):
             rt = node._parse_runtime_state(config, Path('capture-session'))
             self.assertEqual(rt.candidate_source_separation_mm, 35.)
             self.assertEqual(rt.candidate_endpoint_separation_mm, 20.)
+            self.assertTrue(config['candidate_orientation_boundary_seeds'])
+            self.assertEqual(config['candidate_orientation_boundary_seed_value'], -.25)
+            self.assertTrue(rt.candidate_orientation_boundary_seeds)
+            self.assertEqual(rt.candidate_orientation_boundary_seed_value, -.25)
+            previous_config = dict(config)
+            previous_config.pop('candidate_orientation_boundary_seeds')
+            previous_config.pop('candidate_orientation_boundary_seed_value')
+            previous_runtime = node._parse_runtime_state(previous_config, Path('capture-session'))
+            self.assertTrue(previous_runtime.candidate_orientation_boundary_seeds)
+            self.assertEqual(previous_runtime.candidate_orientation_boundary_seed_value, -.25)
+            for invalid in (float('nan'), float('inf'), -float('inf')):
+                with self.assertRaisesRegex(ValueError, 'expected finite float'):
+                    node._parse_runtime_state(dict(config, candidate_orientation_boundary_seed_value=invalid), Path('capture-session'))
             old_config = dict(config, candidate_bead_separation_mm=17.)
             old_config.pop('candidate_source_separation_mm')
             old_config.pop('candidate_endpoint_separation_mm')
@@ -130,9 +143,10 @@ class SharedRosPipelineTests(unittest.TestCase):
             self.assertEqual(old_runtime.candidate_endpoint_separation_mm, 17.)
             self.assertEqual(rt.candidate_source_spacing_mm, 3.)
             self.assertEqual(rt.candidate_segment_start_offset_mm, 10.)
-            self.assertEqual(rt.oriented_cone_max_tilt_deg, 40.)
+            self.assertEqual(rt.oriented_cone_max_tilt_deg, config['oriented_cone_max_tilt_deg'])
             changed = dict(config, candidate_mode='contour_heat_lift', candidate_orientation_update_id=3,
                 candidate_orientation_smoothing=12, candidate_orientation_auto_update=True,
+                candidate_orientation_boundary_seeds=False, candidate_orientation_boundary_seed_value=-.75,
                 candidate_orientation_automatic_trigger=False,
                 candidate_source_spacing_mm=2., candidate_source_separation_mm=40., candidate_endpoint_separation_mm=15.,
                 collision_angle_step_deg=2.5, collision_max_angle_deg=20., collision_retry_neighbors=True,
@@ -143,6 +157,7 @@ class SharedRosPipelineTests(unittest.TestCase):
             for key in ('candidate_source_spacing_mm', 'candidate_source_separation_mm', 'candidate_endpoint_separation_mm',
                         'candidate_orientation_update_id', 'candidate_orientation_smoothing', 'candidate_orientation_auto_update',
                         'candidate_orientation_automatic_trigger',
+                        'candidate_orientation_boundary_seeds', 'candidate_orientation_boundary_seed_value',
                         'collision_angle_step_deg', 'collision_max_angle_deg', 'collision_neighbors_per_side'):
                 self.assertEqual(sent[key], changed[key])
             self.assertFalse(sent['clamp_to_cone_default'])
@@ -183,6 +198,7 @@ class SharedRosPipelineTests(unittest.TestCase):
                 self.assertTrue(response.success, response.message)
                 preview = desktop.prepare(Parameters(mode=mode, count=8, source_separation_mm=35, endpoint_separation_mm=20,
                     clamp_to_cone=True, cone_deg=30, orientation_heat_t=25, orientation_smoothing=8, orient_with_tangent=True,
+                    orientation_boundary_seeds=True, orientation_boundary_seed_value=-.25,
                     collision_enabled=True, collision_clearance_mm=.5, collision_max_angle_deg=15,
                     collision_retry_neighbors=True, collision_xacro_path=str(xacro)))
                 for key in ('start_points', 'end_points', 'start_z_dirs', 'end_z_dirs'):
@@ -196,8 +212,19 @@ class SharedRosPipelineTests(unittest.TestCase):
                 self.assertEqual(response.candidate_count, preview.targets.count)
                 if mode == 'contour_heat_lift':
                     np.testing.assert_array_equal(stage.held_orientation.vectors, preview.orientation_field.vectors)
+                    np.testing.assert_array_equal(stage.held_orientation.heat, preview.orientation_field.heat)
+                    self.assertTrue(data['settings']['orientation_boundary_seeds'])
+                    self.assertEqual(data['settings']['orientation_boundary_seed_value'], -.25)
+                    info = data['inputs']['orientation']
+                    self.assertEqual(info['calculation'], 'vector_heat_initial_temperature_v1')
+                    self.assertEqual(info['initial_occupied_temperature'], 1.)
+                    self.assertEqual(info['initial_other_temperature'], 0.)
+                    self.assertEqual(info['vector_direction'], 'negative_temperature_gradient')
+                    self.assertGreater(info['boundary_seed_count'], 0)
+                    self.assertGreater(np.nanmin(stage.held_orientation.heat), -.25)
             held = node._target_pipeline.held_orientation
-            node.parameters['candidate_orientation_smoothing'] = 1
+            node.parameters.update(candidate_orientation_smoothing=1,
+                candidate_orientation_boundary_seeds=False, candidate_orientation_boundary_seed_value=-.75)
             req = request(folder, field, scan, 'contour_heat_lift', cycle=2)
             response = node._handle_generate_print_candidates(req, SimpleNamespace())
             self.assertTrue(response.success, response.message)
@@ -206,11 +233,16 @@ class SharedRosPipelineTests(unittest.TestCase):
             response = node._handle_generate_print_candidates(req, SimpleNamespace())
             self.assertTrue(response.success, response.message)
             self.assertIsNot(node._target_pipeline.held_orientation, held)
+            self.assertFalse(node._target_pipeline.held_orientation_metadata['boundary_seeds_enabled'])
+            self.assertEqual(node._target_pipeline.held_orientation_metadata['boundary_seed_value'], -.75)
             held = node._target_pipeline.held_orientation
-            node.parameters['candidate_orientation_auto_update'] = True
+            node.parameters.update(candidate_orientation_auto_update=True,
+                candidate_orientation_boundary_seeds=True, candidate_orientation_boundary_seed_value=-.5)
             response = node._handle_generate_print_candidates(request(folder, field, scan, 'contour_heat_lift', cycle=3), SimpleNamespace())
             self.assertTrue(response.success, response.message)
             self.assertIsNot(node._target_pipeline.held_orientation, held)
+            self.assertTrue(node._target_pipeline.held_orientation_metadata['boundary_seeds_enabled'])
+            self.assertEqual(node._target_pipeline.held_orientation_metadata['boundary_seed_value'], -.5)
             req = request(folder, field, scan, 'contour_tangent_lift')
             rejected = node._handle_generate_print_candidates(req, SimpleNamespace())
             self.assertFalse(rejected.success)

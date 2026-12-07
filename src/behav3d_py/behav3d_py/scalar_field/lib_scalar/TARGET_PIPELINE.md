@@ -52,6 +52,8 @@ Relevant keys in each `geometry_representation*_scan_print_loop_config.yaml`:
 | `candidate_normal_continuity` | Existing optional target continuity rule |
 | `candidate_orientation_heat_t` | Orient-field heat coefficient |
 | `candidate_orientation_smoothing` | Vector smoothing iterations, 0–50 |
+| `candidate_orientation_boundary_seeds` | Add active open-edge initial temperatures in orient-field mode; ROS default true |
+| `candidate_orientation_boundary_seed_value` | Initial temperature at finite phi > 0 boundary vertices; ROS default -0.25 |
 | `candidate_orientation_field_displacement` | Use field orientation for initial source displacement; false changes final axes only |
 | `candidate_orientation_auto_update` | Recalculate once for each new cycle directory |
 | `candidate_orientation_automatic_trigger` | IAARC geometry loops: refresh once per scan while its insertion flag is true; overrides unconditional auto-update |
@@ -70,10 +72,22 @@ the two explicit separation controls. Old configs can still supply
 `candidate_bead_separation_mm` as a fallback for absent/negative separation keys;
 this compatibility key is not required or forwarded as a third runtime control.
 
+The orient field starts at temperature 1 on occupied vertices (finite phi <= 0)
+and 0 on all others. Its shared `MeshVectorHeatSolver` diffuses signed initial
+values using scalar extension over every vertex, including zeros. Tool axes
+follow the negative temperature gradient (hot to cold), then vector smoothing
+and the cone apply. Optional active open-edge seeds start at the configured
+temperature. ROS enables them by default with -0.25; the desktop starts disabled
+with a configured value of -1. Occupied boundary vertices retain initial value 1.
+Seed values are initial conditions, not pinned temperatures or post-solve
+scalar overrides. No distance reconstruction or scalar normalization is used.
+
 The orient field is computed on first use and after a goal change. With auto
 update off, it is retained across cycles and mode switches until the update ID
 changes. Changing heat/smoothing settings alone does not recalculate a held
-field. The service uses the output cycle directory as the cycle identifier;
+field; this also applies to the two boundary-seed settings. These controls are
+reloaded and forwarded with the other generation settings before each cycle.
+The service uses the output cycle directory as the cycle identifier;
 direct clients using auto-update must supply distinct directories per cycle.
 Contexts are scoped to the capture session and goal content; switching either
 resets them. A fields-node restart computes a fresh field on first use.

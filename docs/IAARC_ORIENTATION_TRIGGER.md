@@ -15,6 +15,8 @@ insertion_detection_enabled: true
 insertion_scan_frame_id: ur20_base_link
 candidate_orientation_automatic_trigger: true
 candidate_orientation_auto_update: false
+candidate_orientation_boundary_seeds: true
+candidate_orientation_boundary_seed_value: -0.25
 ```
 
 The config is reloaded and sent to `fields_node` before each candidate batch.
@@ -47,8 +49,16 @@ orientation snapshots. `generation.json` records whether a state matched, its
 source, the flag and whether it requested a refresh. Existing field snapshots
 remain deduplicated.
 
-This feature only triggers the existing orientation calculation using occupied
-goal vertices and the current combined scan. It does not derive a separate
+The orientation calculation diffuses initial vertex temperatures using the
+shared Vector Heat Method scalar operation: occupied goal vertices start at 1,
+active open-edge vertices at -0.25 by default, and all others at 0. The optional
+boundary seeds are controlled by the two config keys above. Axes follow the
+negative temperature gradient, then existing smoothing and cone constraints.
+Changing these keys applies at the next field refresh, under the same trigger
+and manual-update policy.
+
+This feature triggers that shared orientation calculation using the current
+combined scan. It does not derive a separate
 adjustment from `active_insert_mesh`, change approach/retract paths, or add robot
 trajectory collision checks. Endpoint collision checking and angular recovery
 continue using the shared generator.

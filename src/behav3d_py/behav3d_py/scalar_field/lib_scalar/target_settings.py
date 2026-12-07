@@ -11,6 +11,8 @@ class TargetSettings:
     orientation_smoothing: int = 8
     orientation_field_displacement: bool = True
     orientation_auto_update: bool = False
+    orientation_boundary_seeds: bool = False
+    orientation_boundary_seed_value: float = -1.0
     source_spacing_mm: float = 3.0
     count: int = 7
     source_separation_mm: float = 38.0

@@ -224,6 +224,8 @@ class FieldsNode(Node):
         self.declare_parameter("candidate_normal_continuity", True)
         self.declare_parameter("candidate_orientation_heat_t", 2000.0)
         self.declare_parameter("candidate_orientation_smoothing", 8)
+        self.declare_parameter("candidate_orientation_boundary_seeds", True)
+        self.declare_parameter("candidate_orientation_boundary_seed_value", -0.25)
         self.declare_parameter("candidate_orientation_field_displacement", True)
         self.declare_parameter("candidate_orientation_auto_update", False)
         self.declare_parameter("candidate_orientation_automatic_trigger", False)
@@ -741,6 +743,8 @@ class FieldsNode(Node):
                 segment_start_offset_mm=segment_start_offset_mm if target_output_mode == "segments" else 0.,
                 orientation_heat_t=float(value("candidate_orientation_heat_t")),
                 orientation_smoothing=int(value("candidate_orientation_smoothing")),
+                orientation_boundary_seeds=bool(value("candidate_orientation_boundary_seeds")),
+                orientation_boundary_seed_value=float(value("candidate_orientation_boundary_seed_value")),
                 orientation_field_displacement=bool(value("candidate_orientation_field_displacement")),
                 orientation_auto_update=bool(value("candidate_orientation_auto_update")),
                 collision_enabled=use_collision, collision_clearance_mm=float(value("collision_threshold_mm")),

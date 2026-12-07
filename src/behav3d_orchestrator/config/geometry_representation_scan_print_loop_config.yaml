@@ -146,9 +146,15 @@ geometry_representation_scan_print_loop:
     candidate_endpoint_separation_mm: 20.0  # Final 3D endpoint distance.
     candidate_bead_width_mm: 40.0  # Nominal width; does not determine fixed spacing.
 
-    # Orient-field mode: occupied goal vertices seed a separate heat field.
+    # Orient-field mode: diffuse initial temperatures; axes follow hot-to-cold flow.
+    # At t=0: occupied vertices = 1, all others = 0, optional active open edges below.
     candidate_orientation_heat_t: 50.0
     candidate_orientation_smoothing: 8
+    # Active open edges: topological boundary vertices with finite phi > 0.
+    # Initial values enter the diffusion; they are not pinned after the solve.
+    # Changes apply on the next manual, automatic or insertion-triggered field refresh.
+    candidate_orientation_boundary_seeds: true
+    candidate_orientation_boundary_seed_value: -0.25
     # True: orient-field axis determines both source displacement and tool axis.
     # False: sequence gradient determines displacement; orient field changes axes only.
     candidate_orientation_field_displacement: true

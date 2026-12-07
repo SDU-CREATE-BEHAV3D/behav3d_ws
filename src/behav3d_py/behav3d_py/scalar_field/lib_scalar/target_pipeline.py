@@ -91,11 +91,22 @@ class TargetPipeline:
                     self.heat_orientation_solver = HeatOrientation(pose.field_vertices_world, self.field_faces, parameters.orientation_heat_t)
                     self.heat_orientation_key = key
                 computed = self.heat_orientation_solver.solve(pose.phi,
-                    parameters.orientation_smoothing)
+                    parameters.orientation_smoothing,
+                    boundary_seeds=parameters.orientation_boundary_seeds,
+                    boundary_seed_value=parameters.orientation_boundary_seed_value)
                 version = uuid.uuid4().hex
                 metadata = dict(source="Occupied goal vertices (finite phi <= 0)", seed_source="occupied_vertices", field_version=version,
                     field_sha256=goal_key, updated_at_cycle=cycle, seed_count=len(computed.seeds),
-                    heat_time=parameters.orientation_heat_t, smoothing_iterations=parameters.orientation_smoothing, smoothing_strength=.5)
+                    heat_time=parameters.orientation_heat_t, smoothing_iterations=parameters.orientation_smoothing, smoothing_strength=.5,
+                    calculation="vector_heat_initial_temperature_v1", initial_occupied_temperature=1.,
+                    initial_other_temperature=0., vector_direction="negative_temperature_gradient")
+                extra = self.heat_orientation_solver.boundary_vertices
+                metadata.update(boundary_seeds_enabled=parameters.orientation_boundary_seeds,
+                    boundary_seed_value=parameters.orientation_boundary_seed_value,
+                    boundary_seed_count=int(np.count_nonzero(np.isfinite(pose.phi[extra]) & (pose.phi[extra] > 0))) if parameters.orientation_boundary_seeds else 0)
+                if parameters.orientation_boundary_seeds:
+                    metadata.update(source="Occupied goal vertices plus active open-edge vertices",
+                                    seed_source="occupied_vertices_and_open_edges")
                 self.held_orientation, self.held_orientation_metadata = computed, metadata
             orientation_field = self.held_orientation
             if parameters.orientation_field_displacement:

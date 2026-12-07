@@ -176,6 +176,62 @@ class ContourOrientationTests(unittest.TestCase):
         self.assertFalse(occupied.active.any())
         np.testing.assert_array_equal(occupied.vectors, np.zeros_like(v))
 
+    def test_signed_initial_temperatures_diffuse_without_overwriting_seeds(self):
+        from workbench.heat_orientation import HeatOrientation
+        v, f = plane()
+        sampler = HeatOrientation(v, f, 1.)
+        phi = v[:, 2] - .043
+        phi[sampler.boundary_vertices[-1]] = np.nan
+        baseline = sampler.solve(phi, 8)
+        disabled = sampler.solve(phi, 8, boundary_seeds=False, boundary_seed_value=-9.)
+        np.testing.assert_array_equal(disabled.heat, baseline.heat)
+        np.testing.assert_array_equal(disabled.vectors, baseline.vectors)
+        extra = sampler.boundary_vertices[np.isfinite(phi[sampler.boundary_vertices]) & (phi[sampler.boundary_vertices] > 0)]
+        occupied = np.flatnonzero(np.isfinite(phi) & (phi <= 0))
+        field = sampler.solve(phi, 8, boundary_seeds=True, boundary_seed_value=-1.)
+        np.testing.assert_array_equal(field.seeds, np.union1d(occupied, extra))
+        self.assertGreater(np.min(field.heat), -1.)
+        self.assertLess(np.max(field.heat), 1.)
+        self.assertLess(np.mean(field.heat[extra]), 0.)
+        self.assertGreater(np.mean(field.heat[occupied]), 0.)
+        self.assertTrue(np.isfinite(field.vectors).all())
+        interior = np.setdiff1d(np.arange(len(v)), field.seeds)
+        self.assertGreater(np.max(np.abs(field.heat[interior] - baseline.heat[interior])), .01)
+        without_occupied = sampler.solve(np.ones(len(v)), 0, boundary_seeds=True)
+        np.testing.assert_array_equal(without_occupied.seeds, sampler.boundary_vertices)
+        self.assertTrue(without_occupied.active.all())
+        self.assertTrue(np.all(without_occupied.heat < 0))
+        self.assertTrue(np.all(without_occupied.heat > -1))
+        with self.assertRaises(ValueError):
+            sampler.solve(phi, 8, boundary_seeds=True, boundary_seed_value=float('nan'))
+
+    def test_zero_initial_boundary_matches_baseline_and_diffusion_is_linear(self):
+        from workbench.heat_orientation import HeatOrientation
+        v, f = plane()
+        phi = v[:, 2] - .043
+        sampler = HeatOrientation(v, f, 4.)
+        baseline = sampler.solve(phi, 0)
+        zero = sampler.solve(phi, 0, boundary_seeds=True, boundary_seed_value=0.)
+        minus_one = sampler.solve(phi, 0, boundary_seeds=True, boundary_seed_value=-1.)
+        minus_two = sampler.solve(phi, 0, boundary_seeds=True, boundary_seed_value=-2.)
+        np.testing.assert_array_equal(zero.heat, baseline.heat)
+        np.testing.assert_allclose(minus_two.heat, 2 * minus_one.heat - zero.heat, atol=1e-12)
+        occupied = sampler.solve(-np.ones(len(v)), 0, boundary_seeds=True)
+        np.testing.assert_array_equal(occupied.heat, np.ones(len(v)))
+        np.testing.assert_array_equal(occupied.vectors, np.zeros_like(v))
+
+    def test_heat_flow_points_away_from_hot_occupied_vertices_and_time_spreads_heat(self):
+        from workbench.heat_orientation import HeatOrientation
+        v, f = plane()
+        phi = v[:, 2] - .043
+        field = HeatOrientation(v, f, 1.).solve(phi, 0)
+        center = (np.abs(v[:, 0]) < .02) & (v[:, 2] > .05) & (v[:, 2] < .1)
+        self.assertGreater(np.mean(field.raw[center, 2]), .99)
+        self.assertLess(np.mean(field.heat[v[:, 2] > .15]), np.mean(field.heat[center]))
+        longer = HeatOrientation(v, f, 50.).solve(phi, 0)
+        self.assertLess(np.std(longer.heat), np.std(field.heat))
+        self.assertGreater(np.mean(longer.heat[v[:, 2] > .15]), np.mean(field.heat[v[:, 2] > .15]))
+
     def test_mode_lifts_from_selected_sources_and_updates_with_each_contour(self):
         with tempfile.TemporaryDirectory(dir=APP / "workbench/.cache/tmp") as directory:
             inp = InputOptions()
@@ -215,6 +271,10 @@ class ContourOrientationTests(unittest.TestCase):
             np.testing.assert_array_equal(heat.orientation_field.seeds,
                 np.flatnonzero(np.isfinite(heat.pose.phi) & (heat.pose.phi <= 0)))
             self.assertEqual(heat.input_metadata["orientation"]["seed_source"], "occupied_vertices")
+            self.assertEqual(heat.input_metadata["orientation"]["calculation"], "vector_heat_initial_temperature_v1")
+            self.assertEqual(heat.input_metadata["orientation"]["initial_occupied_temperature"], 1.)
+            self.assertEqual(heat.input_metadata["orientation"]["initial_other_temperature"], 0.)
+            self.assertEqual(heat.input_metadata["orientation"]["vector_direction"], "negative_temperature_gradient")
             self.assertEqual(heat.input_metadata["orientation"]["application"], "final_axes_only")
             heat_solver = session.heat_orientation_solver
             lifted = session.prepare(replace(hp, orientation_field_displacement=True))

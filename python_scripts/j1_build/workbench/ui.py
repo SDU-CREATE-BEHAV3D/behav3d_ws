@@ -385,11 +385,16 @@ class Workbench(QtWidgets.QMainWindow):
         self.heat_orientation_group = QtWidgets.QGroupBox("Occupied heat orientation · comparison")
         column.addWidget(self.heat_orientation_group)
         heat_form = QtWidgets.QFormLayout(self.heat_orientation_group)
-        note = QtWidgets.QLabel("Seeds are occupied goal vertices with finite phi <= 0. Hold the field until Update orientation field, or enable automatic updates for each cycle. Calculation settings apply on update; source displacement and the cone apply immediately.")
+        note = QtWidgets.QLabel("Initial temperature: occupied vertices = 1, all others = 0. Optionally assign active open-edge vertices a custom initial value. Vector Heat Method scalar diffusion produces the field; vectors follow hot-to-cold flow. Calculation settings apply on Update orientation field or the next automatic update; source displacement and the cone apply immediately.")
         note.setWordWrap(True)
         heat_form.addRow(note)
         self._number(heat_form, "Heat time coefficient", "orientation_heat_t", 2000., .001, 1000000.)
         self._number(heat_form, "Vector smoothing steps", "orientation_smoothing", 8, 0, 50)
+        self._check(heat_form, "Use active open-edge seeds", "orientation_boundary_seeds", False)
+        self._number(heat_form, "Open-edge seed value", "orientation_boundary_seed_value", -1., -1000., 1000., decimals=3).setToolTip(
+            "Initial temperature at active open-edge vertices (finite phi > 0), before diffusion. Occupied vertices start at 1; all others start at 0. Temperatures evolve during the solve and are not pinned afterward. Apply with Update orientation field.")
+        self.controls["orientation_boundary_seeds"].toggled.connect(self.controls["orientation_boundary_seed_value"].setEnabled)
+        self.controls["orientation_boundary_seed_value"].setEnabled(self.controls["orientation_boundary_seeds"].isChecked())
         self._check(heat_form, "Use field for source displacement", "orientation_field_displacement", True)
         self._check(heat_form, "Auto-update every cycle", "orientation_auto_update", False)
         self.update_orientation_button = QtWidgets.QPushButton("Update orientation field")
@@ -754,6 +759,7 @@ class Workbench(QtWidgets.QMainWindow):
         self.orientation_group.setEnabled(self.controls["mode"].currentText() == "contour_tangent_lift")
         self.heat_orientation_group.setEnabled(self.controls["mode"].currentText() == "contour_heat_lift")
         self.loaded_targets = None
+        self.controls["orientation_boundary_seed_value"].setEnabled(self.controls["orientation_boundary_seeds"].isChecked())
         self.loaded_target_label.setText("No target YAML loaded")
 
     def parameters_changed(self, *_):
@@ -1119,9 +1125,11 @@ class Workbench(QtWidgets.QMainWindow):
                 if p.orientation_field is not None:
                     info = p.input_metadata["orientation"]
                     current = p.parameters
-                    pending = (info["heat_time"], info["smoothing_iterations"]) != (
-                        current.orientation_heat_t, current.orientation_smoothing)
-                    if info.get("seed_source") != "occupied_vertices":
+                    pending = (info["heat_time"], info["smoothing_iterations"], info.get("boundary_seeds_enabled", False), info.get("boundary_seed_value", -1.)) != (
+                        current.orientation_heat_t, current.orientation_smoothing, current.orientation_boundary_seeds, current.orientation_boundary_seed_value)
+                    if info.get("calculation") != "vector_heat_initial_temperature_v1":
+                        field_status = "Saved field uses an earlier method; press Update for temperature diffusion"
+                    elif info.get("seed_source") not in {"occupied_vertices", "occupied_vertices_and_open_edges"}:
                         field_status = "Previous contour seeds; press Update to use occupied vertices"
                     elif info.get("lookahead_mm", 0) > 0:
                         field_status = "Saved field includes look-ahead; press Update to remove it"
@@ -1129,7 +1137,9 @@ class Workbench(QtWidgets.QMainWindow):
                         field_status = ("Settings pending; next cycle or press Update" if current.orientation_auto_update
                                         else "Calculation settings changed; press Update to apply")
                     else:
-                        field_status = "Auto-update every cycle" if current.orientation_auto_update else "Occupied vertex seeds · held until manual update"
+                        field_status = "Auto-update every cycle" if current.orientation_auto_update else (
+                            "Occupied + open-edge seeds · held until manual update" if info.get("boundary_seeds_enabled", False)
+                            else "Occupied vertex seeds · held until manual update")
                     self.orientation_field_status.setText(f"Field updated at cycle {info['updated_at_cycle']} · {field_status}")
                 self.log.appendPlainText(f"Preview · {len(p.candidates.sampling_points)} sources → {p.targets.count} targets · "
                     f"{p.timings['preview_s']:.2f} s · contour {'cached' if p.geometry_cached else 'recomputed'}")
@@ -1341,8 +1351,12 @@ class Workbench(QtWidgets.QMainWindow):
         if np.any(visible):
             mesh = polydata(points, faces[visible])
             mesh["orientation_heat"] = field.heat
+            finite_heat = field.heat[np.isfinite(field.heat)]
+            info = preview.input_metadata.get("orientation", {})
+            boundary_value = info.get("boundary_seed_value", -1.) if info.get("boundary_seeds_enabled", False) else 0.
+            heat_range = (min(0., boundary_value, float(finite_heat.min())), max(1., boundary_value, float(finite_heat.max())))
             self.actors["orientation_heat"] = self.plotter.add_mesh(mesh, scalars="orientation_heat",
-                cmap="viridis", clim=(0, 1), opacity=.8, lighting=False, show_scalar_bar=False,
+                cmap="viridis", clim=heat_range, opacity=.8, lighting=False, show_scalar_bar=False,
                 pickable=False, reset_camera=False, name="orientation_heat")
             self.actors["orientation_heat"].SetVisibility(self.layers["orientation_heat"].isChecked())
 

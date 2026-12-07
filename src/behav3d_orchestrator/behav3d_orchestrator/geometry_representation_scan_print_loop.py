@@ -57,6 +57,8 @@ GENERATION_PARAMETER_DEFAULTS = {
     "candidate_normal_continuity": True,
     "candidate_orientation_heat_t": 2000.0,
     "candidate_orientation_smoothing": 8,
+    "candidate_orientation_boundary_seeds": True,
+    "candidate_orientation_boundary_seed_value": -0.25,
     "candidate_orientation_field_displacement": True,
     "candidate_orientation_auto_update": False,
     "candidate_orientation_automatic_trigger": False,

@@ -14,10 +14,10 @@ server is required. Optional collision checking uses `python-fcl` and `pycollada
 included in the requirements. Production text and the UI
 are in English, including numeric formatting.
 
-## Launch from the repository root
+## Launch from any PowerShell directory
 
 ```powershell
-.\python_scripts\j1_build\run_workbench.cmd
+& "C:\Users\luh\.codex\.chatgpt-projects\g-p-6ad757565ed48191b7bb8407af97751a\behav3d_sim\run_workbench.cmd"
 ```
 
 The existing `run_simulation.cmd` launcher retains the reference loop.
@@ -119,8 +119,24 @@ infinity) are excluded. This uses the existing vertical-clearance phi model,
 not a new DDS voxel-occupancy query. No contour sampling or nearest-vertex
 snapping is used to select these heat seeds. The implementation is isolated in
 `heat_orientation.py`; the original sequence field still selects candidates.
+Each update starts from a vertex temperature distribution at `t = 0`:
+occupied vertices are **1** and all other vertices are **0**. Optional active
+open-edge seeds use their configured initial temperature (default **-1**).
+The scalar diffusion operation of Potpourri3D's `MeshVectorHeatSolver` receives
+**every vertex**, including the zeros. It diffuses the signed values and an
+all-ones indicator and divides the results, as defined by its
+[Vector Heat Method scalar extension](https://geometry-central.net/surface/algorithms/vector_heat_method/#scalar-extension).
+The result is a diffused temperature field, not a normalized distance field.
+There is no distance/Poisson reconstruction, scalar min-max normalization, or
+post-solve overwrite of seed values. These are initial temperatures, not fixed
+Dirichlet boundary conditions.
+
+Axes follow **negative temperature gradients** (hot to cold), so an occupied
+region at 1 sends axes toward the initially cooler available surface. Cold
+open-edge seeds can attract this flow toward the goal boundary.
 **Heat time coefficient** defaults to 2000 and **Vector smoothing steps** to 8.
-Set smoothing to 0 to inspect raw heat gradients. Smoothing averages tangent
+The coefficient controls diffusion time (`t_coef * mean_edge_length**2`);
+set smoothing to 0 to inspect raw heat-flow directions. Smoothing averages tangent
 vectors on the available side. Scalar values are not
 changed by vector smoothing, and heat solvers are cached per goal/coefficient.
 
@@ -138,7 +154,7 @@ the goal automatically calculates a new field because its mesh may differ.
 A calculation with no occupied vertices remains held as an undefined field
 until updated; undefined axes fall back to the legacy direction. Unseeded
 connected components are excluded. A fully occupied component has a constant
-field and no available direction.
+temperature of 1 and no available direction.
 
 Each calculation stores one compact NPZ in session inputs, shared by subsequent
 cycles, with its version and calculation settings recorded in history. Only
@@ -146,8 +162,9 @@ the current field stays cached in memory. Save/open state preserves the exact
 held scalar, vectors, seeds and display mask without solving them again.
 The look-ahead operation and its control have been removed. Older settings
 ignore that parameter. A previously saved field remains held as recorded;
-the panel asks for Update if its snapshot includes look-ahead, and the next
-manual or automatic recalculation uses only local vector smoothing.
+the panel asks for Update if its snapshot uses an older calculation method or
+includes look-ahead. The next manual or automatic recalculation uses the initial
+temperature distribution and local vector smoothing.
 
 By default **Use field for source displacement** is on: sample the field at
 the contour source, apply the optional world-Z cone, and displace by bead height
@@ -161,12 +178,31 @@ unclamped smoothed field, mapped seeds, and scalar distribution. They are
 cleared when switching modes. Seeds are hidden by default and can be enabled
 independently in the layer list. Previously saved fields with contour seeds stay
 held when opened; the panel identifies them and asks for Update to use occupied
-vertices. The heat distance is still an approximation and vector averaging and
+vertices. The temperature diffusion is still an approximation and vector averaging and
 final barycentric interpolation can still produce local artifacts. This is a
 comparison mode. The shared collision filter is available independently.
 Saved defaults and states retain both modes and their separate parameters.
 
+#### Active open-edge seeds
+
+In **Occupied heat orientation**, **Use active open-edge seeds** assigns a
+custom **initial temperature** to topological boundary vertices with finite
+`phi > 0`. The checkbox defaults to off; **Open-edge seed value** defaults to
+**-1**. Occupied boundary vertices retain their initial value of 1.
+Unknown/no-hit vertices are excluded from both seed sets.
+
+All remaining vertices start at 0. The signed initial values participate in
+Vector Heat Method scalar diffusion, so changing the boundary temperature
+influences the surrounding field. The values at seeds are allowed to evolve;
+they are not reset to 1 or -1 after diffusion. Vectors follow `-gradient(T)`,
+then the existing vector smoothing and orientation cone apply. The sequence
+field and its source priorities are unchanged. Changes follow the existing
+held-field policy: press **Update orientation field** or wait for the next
+enabled per-cycle update. Save defaults / Save state retain the controls and
+the actual field; the heat display range includes the initial seed values.
+
 ### Optional tool collision checking
+
 
 For inspection, enable **Layers → Collision checks · tool phantom**. The
 **Collision debug · display only** panel selects a source candidate and each
