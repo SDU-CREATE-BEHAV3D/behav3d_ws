@@ -110,6 +110,18 @@ As in existing modes, YAML target Z also orients the bead in DDS; tool and
 material axes have not yet been separated. Saved target axes and parameters
 are used by state/history playback. Existing modes remain unchanged.
 
+### Load a precomputed sequence field
+
+Use **Load sequence field...** in the top toolbar to select a saved field NPZ.
+The file supplies the goal geometry, placement and existing sequence scalars;
+loading does not recalculate its sequence heat. Both current editor exports
+and legacy field-state NPZ files are accepted. Invalid/incomplete files fail
+before replacing the active field. The operation retains accepted beads and
+the environment, invalidates the preview and calculates a fresh orientation
+field on its next use. Width-field mode resets to fixed width when the goal
+changes, as with Save and use in the field editor. **Save defaults** retains
+the newly loaded input for the next launch.
+
 ### Occupied-vertex heat orientation (comparison)
 
 Select **Mode: contour_heat_lift**; the mode identifier is retained for existing
@@ -182,6 +194,48 @@ vertices. The temperature diffusion is still an approximation and vector averagi
 final barycentric interpolation can still produce local artifacts. This is a
 comparison mode. The shared collision filter is available independently.
 Saved defaults and states retain both modes and their separate parameters.
+
+#### Goal open-edge outline (display only)
+
+**Goal open edges** draws a dark-gray outline around topological boundary
+edges (edges incident to exactly one triangle). It starts disabled and remains
+independent of the triangle wireframe, scalar colors and cold-seed selection.
+It neither modifies the mesh nor changes raycasting or target generation.
+
+#### Orientation vector spacing (display only)
+
+**Vector length (mm)** defaults to **14.4 mm**, 10% shorter than the earlier
+16 mm arrows. It changes glyph size only. **Vector display spacing (mm)**
+defaults to **15 mm** and changes live. A small
+greedy KDTree filter retains active vertices with valid, nonzero field vectors
+and excludes neighboring arrow origins within the configured **3D distance**.
+A fixed goal-wide random order keeps redraws reproducible and avoids patterns
+from mesh vertex indices. The previous index-stride/approximately-400-arrow
+limit is replaced by this distance control. Larger spacing shows fewer arrows.
+
+Arrows still use existing vertex vectors; no interpolation or field solve is
+needed. This is a minimum separation rather than an exact lattice. Nearby
+surface sheets can suppress each other's arrows because the distance is
+Euclidean, not geodesic. The setting is retained by Save defaults and Save state
+and changes no candidates, targets or simulation geometry.
+
+#### Orientation tilt colors (display only)
+
+Enable **Orientation field · tilt colors** in the layer list for an alternative
+view of the held field. It colors the angle to world +Z with the reference's
+turquoise–white–violet palette: negative tilt, vertical, positive tilt. The
+legend defaults to **-45 / 0 / +45 degrees**. **Tilt color range (+/-)** changes
+that symmetric range; larger magnitudes use the end colors. The range and layer
+visibility are retained by Save defaults and Save state.
+
+The angle magnitude includes all three vector components. Its sign follows the
+goal's dominant horizontal PCA axis, with the largest world component positive:
++X for an XZ wall, +Y for a YZ wall. It is independent of the camera and face
+winding. Zero/undefined vectors are omitted. These are the same held field
+vectors shown by the arrows, before per-target cone and collision adjustments.
+The original arrows remain independently available. Heat and tilt surfaces
+switch each other off to avoid overlapping scalar colors on the same triangles.
+This changes display only: no field solve, candidate generation or DDS update.
 
 #### Active open-edge seeds
 
@@ -446,8 +500,9 @@ recomputed on `mesh/goal_field_original_mm_centered_30.obj`, using the bottom
 inverse-width map is `mesh/fields/width_field_inverse_heat_centered_30.npz`.
 `mesh/fault_region.stl` contains the updated fault region; it does not affect
 the heat field. Earlier field files remain available. The reference-loop
-launcher reads the same saved input preferences. Paper, Front and Top frame
-the active goal; Paper looks from +X/-Y and above, with world Z kept upright.
+launcher reads the same saved input preferences. Front and Top frame the active
+goal. Paper looks from +X/-Y and above, with world Z kept upright, and centers
+the visible goal, scan base and beads with a margin around their projected bounds.
 
 - `InputOptions`: `scan_mesh`, `scan_scale` and `scan_yaw` (degrees around Z).
   Use an absolute scan path or a path relative to the data/repository root,
@@ -514,8 +569,12 @@ restore their original appearance until **Apply Arctic style** is pressed.
   including the batch preview when enabled. The original camera is restored
   afterward. Repeated captures never overwrite earlier sets and do not export
   simulation checkpoints or meshes.
-- Camera and layer settings persist between batches. **Paper view / frame goal**
-  enables orthographic projection and frames the goal.
+- Camera and layer settings persist between batches. **Paper view / frame scene**
+  enables orthographic projection and centers the visible physical scene,
+  including the scan base, accepted beads and visible batch preview. It keeps
+  the current framing scale when sufficient and widens it only when needed to
+  leave a margin around the projected geometry. Debug tool/domain actors do
+  not enlarge this frame. Save captures uses the same Paper framing.
 - **Front** looks toward +Y with Z up (the XZ elevation). **Top** looks down Z
   with Y up (the XY plan). Both are orthographic and frame the goal. Rotating
   from an exact top view first moves slightly off the pole to preserve a valid

@@ -54,6 +54,9 @@ class DisplayOptions:
     run_cycles: int = 10
     goal_opacity: float = 0.25
     goal_lighting: bool = False
+    orientation_tilt_range_deg: float = 45.0
+    orientation_vector_spacing_mm: float = 15.0
+    orientation_vector_length_mm: float = 14.4
     domain_opacity: float = 0.2
     camera_controls: str = "Rhino"
     target_axis_length_mm: float = 14.0
@@ -84,7 +87,7 @@ class DisplayOptions:
     ssao_kernel_size: int = 64
     ssao_strength: float = 1.0
     layers: dict = field(default_factory=lambda: {
-        "goal": True, "goal_edges": True, "environment": True,
+        "goal": True, "goal_edges": True, "goal_boundary": False, "environment": True,
         "deposits": True, "bead_edges": True, "contour": True,
         "phantom": True, "sources": True, "candidates": True,
         "paths": True, "last": True, "offset": False, "axes": False,
@@ -94,4 +97,5 @@ class DisplayOptions:
         "target_imported": True,
         "orientation_vectors": True, "orientation_samples": True, "orientation_tangents": False,
         "orientation_field_vectors": True, "orientation_field_seeds": False, "orientation_heat": False,
+        "orientation_tilt": False,
     })

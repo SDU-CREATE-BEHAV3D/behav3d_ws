@@ -15,10 +15,11 @@ from lib_scalar.viz_dds import attach_viewer, add_colored_point_cloud, add_line_
 from .config import Parameters, SimulationOptions, DisplayOptions
 from .session import Session
 from .appearance import arctic_display, configure_studio_lighting, set_contact_shading, surface_material
-from .navigation import capture_camera, configure_navigation, restore_camera
+from .navigation import capture_camera, configure_navigation, restore_camera, frame_paper_geometry
 from .telemetry import event
 from .target_frames import AXIS_COLORS, frame_glyphs, select_target_frames
 from .target_history import load_frame_yaml
+from .orientation_display import TILT_CMAP, TILT_TITLE, signed_vertical_tilt, spaced_vector_indices, open_edge_indices
 from .preferences import (DEFAULTS_PATH, load_defaults, options_from_dict, save_defaults,
                           camera_settings, apply_camera_settings)
 from .state import save_state, load_state
@@ -81,7 +82,7 @@ class Worker(QtCore.QObject):
                 extra = self.session.move_scene_mesh(job["mesh_index"], job["mesh_transform"])
                 preview = None
             elif action == "use_field":
-                extra = self.session.use_field(job["field_path"])
+                extra = self.session.use_field(job["field_path"], require_editor=job.get("require_editor", True))
                 self.paths.update(field_path=self.session.fixed_field_path,
                                   original_path=self.session.original_field_path)
                 preview = None
@@ -199,6 +200,8 @@ class Workbench(QtWidgets.QMainWindow):
         self.save_defaults_button = self.button("Save defaults", self.save_current_defaults, storage)
         self.save_state_button = self.button("Save state…", self.choose_save_state, storage)
         self.open_state_button = self.button("Open state…", self.choose_open_state, storage)
+        self.load_sequence_button = self.button("Load sequence field…", self.choose_sequence_field, storage)
+        self.load_sequence_button.setToolTip("Load a precomputed goal/sequence NPZ. Retains accepted beads and the environment; does not recalculate the sequence field.")
         self.field_editor_button = self.button("Calculate field…", self.choose_field_editor, storage)
         self.captures_button = self.button("Save captures", self.save_captures, storage)
         self.captures_button.setToolTip("Save Paper, Front and Top PNGs in the session captures folder, keeping current layers and appearance.")
@@ -448,6 +451,7 @@ class Workbench(QtWidgets.QMainWindow):
         form = self._group(column, "Layers · display only")
         for key, label, visible in [
             ("goal", "Goal and scalar field", True), ("goal_edges", "Goal edges", False),
+            ("goal_boundary", "Goal open edges", False),
             ("environment", "Environment · scan + added meshes", True),
             ("deposits", "Bead surface", True), ("bead_edges", "Bead edges", False),
             ("domain", "DDS domain", False), ("contour", "Phi contour", True),
@@ -458,6 +462,7 @@ class Workbench(QtWidgets.QMainWindow):
             ("orientation_field_vectors", "Orientation field · vectors", True),
             ("orientation_field_seeds", "Orientation field · seeds", False),
             ("orientation_heat", "Orientation field · heat", False),
+            ("orientation_tilt", "Orientation field · tilt colors", False),
             ("phantom", "DDS phantom", True),
             ("sources", "Source samples", True), ("candidates", "Candidates", True),
             ("paths", "Paths", False), ("last", "Last batch · targets", True),
@@ -471,6 +476,8 @@ class Workbench(QtWidgets.QMainWindow):
             widget.toggled.connect(lambda checked, k=key: self.layer_changed(k, checked))
             self.layers[key] = widget
             form.addRow(widget)
+        self.layers["orientation_tilt"].setToolTip("Signed angle from +Z of the displayed field vectors, before target cone/collision adjustments. Sign follows the goal's main horizontal axis (+X for an XZ wall), independent of the camera. Turquoise: negative; white: vertical; violet: positive. Alternative to the heat surface; arrows remain independent.")
+        self.layers["goal_boundary"].setToolTip("Dark-gray outline of topological open edges, separate from triangle wireframe and cold orientation seeds.")
         for key in ("target_history", "target_preview", "target_imported"):
             self.layers[key].setToolTip("Selected start/endpoint frames. X red, Y green, Z blue. Z follows the target; X/Y complete a stable display frame because YAML stores O and Z only.")
         debug_form = self._group(column, "Collision debug · display only")
@@ -525,6 +532,26 @@ class Workbench(QtWidgets.QMainWindow):
         self.goal_opacity.setValue(self.display_defaults.goal_opacity)
         self.goal_opacity.valueChanged.connect(self.opacity_changed)
         form.addRow("Goal opacity", self.goal_opacity)
+        self.orientation_tilt_range = QtWidgets.QDoubleSpinBox()
+        self.orientation_tilt_range.setRange(1., 180.)
+        self.orientation_tilt_range.setSuffix(" degrees")
+        self.orientation_tilt_range.setValue(self.display_defaults.orientation_tilt_range_deg)
+        self.orientation_tilt_range.setToolTip("Symmetric tilt-color scale. Angles beyond the range use the end colors. Display only.")
+        self.orientation_tilt_range.valueChanged.connect(self.orientation_display_changed)
+        form.addRow("Tilt color range (+/-)", self.orientation_tilt_range)
+        self.orientation_vector_spacing = QtWidgets.QDoubleSpinBox()
+        self.orientation_vector_spacing.setRange(.1, 1000.)
+        self.orientation_vector_spacing.setDecimals(1)
+        self.orientation_vector_spacing.setValue(self.display_defaults.orientation_vector_spacing_mm)
+        self.orientation_vector_spacing.setToolTip("Minimum 3D distance between displayed field arrows. Fixed sampling order; no field or target recalculation. Larger values show fewer arrows.")
+        self.orientation_vector_spacing.valueChanged.connect(self.orientation_display_changed)
+        form.addRow("Vector display spacing (mm)", self.orientation_vector_spacing)
+        self.orientation_vector_length = QtWidgets.QDoubleSpinBox()
+        self.orientation_vector_length.setRange(1., 100.)
+        self.orientation_vector_length.setDecimals(1)
+        self.orientation_vector_length.setValue(self.display_defaults.orientation_vector_length_mm)
+        self.orientation_vector_length.valueChanged.connect(self.orientation_display_changed)
+        form.addRow("Vector length (mm)", self.orientation_vector_length)
         self.domain_opacity = QtWidgets.QDoubleSpinBox()
         self.domain_opacity.setRange(0, 1)
         self.domain_opacity.setSingleStep(0.05)
@@ -600,7 +627,7 @@ class Workbench(QtWidgets.QMainWindow):
         self.camera_controls.currentTextChanged.connect(lambda value: configure_navigation(self.plotter, value))
         configure_navigation(self.plotter, self.camera_controls.currentText())
         form.addRow("Camera controls", self.camera_controls)
-        self.paper_button = QtWidgets.QPushButton("Paper view / frame goal")
+        self.paper_button = QtWidgets.QPushButton("Paper view / frame scene")
         self.paper_button.clicked.connect(self.paper_view)
         form.addRow(self.paper_button)
         views = QtWidgets.QHBoxLayout()
@@ -683,6 +710,9 @@ class Workbench(QtWidgets.QMainWindow):
     def display_settings(self):
         return replace(self.display_defaults, run_cycles=self.run_count.value(),
             goal_opacity=self.goal_opacity.value(), goal_lighting=self.goal_lighting.isChecked(),
+            orientation_tilt_range_deg=self.orientation_tilt_range.value(),
+            orientation_vector_spacing_mm=self.orientation_vector_spacing.value(),
+            orientation_vector_length_mm=self.orientation_vector_length.value(),
             domain_opacity=self.domain_opacity.value(), light_intensity=self.light_intensity.value(),
             phantom_opacity=self.phantom_opacity.value(), bead_material=self.bead_material.currentText(),
             collision_debug_opacity=self.collision_debug_opacity.value(),
@@ -739,6 +769,9 @@ class Workbench(QtWidgets.QMainWindow):
                   (self.edge_opacity["bead_edges"], display.bead_edge_opacity), (self.run_count, display.run_cycles),
                   (self.target_axis_length, display.target_axis_length_mm), (self.target_axis_thickness, display.target_axis_thickness),
                   (self.target_starts, display.target_show_starts), (self.target_endpoints, display.target_show_endpoints)]
+        pairs.append((self.orientation_tilt_range, display.orientation_tilt_range_deg))
+        pairs.append((self.orientation_vector_spacing, display.orientation_vector_spacing_mm))
+        pairs.append((self.orientation_vector_length, display.orientation_vector_length_mm))
         blockers = [QtCore.QSignalBlocker(widget) for widget, _ in pairs]
         try:
             for widget, value in pairs:
@@ -785,6 +818,16 @@ class Workbench(QtWidgets.QMainWindow):
         if path:
             self.pause()
             self.submit("load_target_yaml", target_yaml_path=path)
+
+    def choose_sequence_field(self):
+        if self.busy or not self.initialized or self.review_cycle is not None:
+            return
+        self.pause()
+        self.timer.stop()
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Load sequence field",
+            str(Path(self.latest["field_path"]).parent), "Sequence field state (*.npz)")
+        if path:
+            self.submit("use_field", field_path=path, require_editor=False)
 
     def choose_field_editor(self):
         if self.busy or not self.initialized:
@@ -916,6 +959,7 @@ class Workbench(QtWidgets.QMainWindow):
         self.save_state_button.setEnabled(not self.busy and self.initialized)
         self.open_state_button.setEnabled(not self.busy)
         self.field_editor_button.setEnabled(not self.busy and self.initialized)
+        self.load_sequence_button.setEnabled(not self.busy and self.initialized)
         self.captures_button.setEnabled(not self.busy and self.initialized)
         self.timeline_slider.setEnabled(not self.busy and not self.running and bool(self.latest and self.latest["history"]))
         self.live_button.setEnabled(not self.busy and self.review_cycle is not None)
@@ -925,7 +969,7 @@ class Workbench(QtWidgets.QMainWindow):
                            self.clear_beads_button,
                            self.export_button, self.load_target_button, self.add_scene_mesh_button,
                            self.move_scene_mesh_button, self.save_defaults_button, self.save_state_button,
-                           self.open_state_button, self.field_editor_button, self.captures_button):
+                           self.open_state_button, self.field_editor_button, self.load_sequence_button, self.captures_button):
                 button.setEnabled(False)
 
     def timeline_changed(self, value):
@@ -1207,6 +1251,17 @@ class Workbench(QtWidgets.QMainWindow):
         self.actors["goal"] = self.plotter.add_mesh(goal, scalars="priority", cmap="autumn",
             opacity=self.goal_opacity.value(), lighting=self.goal_lighting.isChecked(),
             show_scalar_bar=False, name="goal", reset_camera=False)
+        boundary_edges = open_edge_indices(result["field_faces"])
+        boundary_ids, boundary_lines = np.unique(boundary_edges, return_inverse=True)
+        self._lines("goal_boundary", "goal_boundary", result["field_vertices"][boundary_ids],
+                    boundary_lines.reshape(-1, 2), "#4d5351")
+        boundary = self.actors.get("goal_boundary")
+        if boundary is not None:
+            boundary.prop.opacity = .85
+            boundary.prop.line_width = 1.8
+            boundary.SetUseBounds(False)
+            boundary.mapper.SetResolveCoincidentTopologyToPolygonOffset()
+            boundary.mapper.SetRelativeCoincidentTopologyLineOffsetParameters(0, -8)
         self._environment_scene(result)
         self.plotter.add_axes()
         self.plotter.hide_axes()
@@ -1330,7 +1385,9 @@ class Workbench(QtWidgets.QMainWindow):
                 self.actors[key].SetVisibility(self.layers[key].isChecked())
 
     def _heat_orientation_scene(self, preview):
-        for key in ("orientation_field_vectors", "orientation_field_seeds", "orientation_heat"):
+        if TILT_TITLE in self.plotter.scalar_bars:
+            self.plotter.remove_scalar_bar(TILT_TITLE, render=False)
+        for key in ("orientation_field_vectors", "orientation_field_seeds", "orientation_heat", "orientation_tilt", "orientation_tilt_legend"):
             self.plotter.remove_actor(key, render=False)
             self.actors.pop(key, None)
         field = getattr(preview, "orientation_field", None)
@@ -1338,12 +1395,12 @@ class Workbench(QtWidgets.QMainWindow):
             return
         points = preview.pose.field_vertices_world
         self._cloud("orientation_field_seeds", "orientation_field_seeds", points[field.seeds], "#efb52a", 7)
-        indices = np.flatnonzero(field.active)
-        indices = indices[::max(1, int(np.ceil(len(indices) / 400)))]
+        indices = spaced_vector_indices(points, field.vectors, field.active,
+                                        self.orientation_vector_spacing.value() * .001)
         if len(indices):
             offset = -np.asarray(self.plotter.renderer.camera.GetDirectionOfProjection()) * .0015
             self.actors["orientation_field_vectors"] = self.plotter.add_arrows(points[indices] + offset,
-                field.vectors[indices], mag=.016, color="#e86c35", lighting=False, pickable=False,
+                field.vectors[indices], mag=self.orientation_vector_length.value() * .001, color="#e86c35", lighting=False, pickable=False,
                 reset_camera=False, name="orientation_field_vectors")
             self.actors["orientation_field_vectors"].SetVisibility(self.layers["orientation_field_vectors"].isChecked())
         faces = self.latest["field_faces"]
@@ -1359,8 +1416,39 @@ class Workbench(QtWidgets.QMainWindow):
                 cmap="viridis", clim=heat_range, opacity=.8, lighting=False, show_scalar_bar=False,
                 pickable=False, reset_camera=False, name="orientation_heat")
             self.actors["orientation_heat"].SetVisibility(self.layers["orientation_heat"].isChecked())
+        angles = signed_vertical_tilt(points, field.vectors)
+        visible = np.all(np.isfinite(angles[faces]), axis=1) & np.any(field.active[faces], axis=1)
+        if np.any(visible):
+            mesh = polydata(points, faces[visible])
+            mesh["orientation_tilt_deg"] = angles
+            limit = self.orientation_tilt_range.value()
+            self.actors["orientation_tilt"] = self.plotter.add_mesh(mesh, scalars="orientation_tilt_deg",
+                cmap=TILT_CMAP, clim=(-limit, limit), opacity=1., lighting=False, show_scalar_bar=False,
+                pickable=False, reset_camera=False, name="orientation_tilt")
+            # Keep the sequence surface from tinting this coplanar color layer.
+            self.actors["orientation_tilt"].mapper.SetResolveCoincidentTopologyToPolygonOffset()
+            self.actors["orientation_tilt"].mapper.SetRelativeCoincidentTopologyPolygonOffsetParameters(-2., -2.)
+            legend = self.plotter.add_scalar_bar(TILT_TITLE, mapper=self.actors["orientation_tilt"].mapper,
+                vertical=False, position_x=.30, position_y=.04, width=.40, height=.08,
+                n_labels=3, fmt="%+.0f", title_font_size=13, label_font_size=12, color="#333333")
+            self.actors["orientation_tilt_legend"] = legend
+            shown = self.layers["orientation_tilt"].isChecked()
+            self.actors["orientation_tilt"].SetVisibility(shown)
+            legend.SetVisibility(shown)
+
+    def orientation_display_changed(self, *_):
+        if self.preview is not None:
+            self._heat_orientation_scene(self.preview)
+            self.plotter.render()
 
     def layer_changed(self, key, checked):
+        if checked and key in {"orientation_heat", "orientation_tilt"}:
+            other = "orientation_heat" if key == "orientation_tilt" else "orientation_tilt"
+            self.layers[other].setChecked(False)
+        if key == "orientation_tilt":
+            legend = self.actors.get("orientation_tilt_legend")
+            if legend is not None:
+                legend.SetVisibility(checked)
         if key == "collision_debug":
             self._draw_collision_debug()
         if key in {"target_history", "target_preview", "target_imported"}:
@@ -1622,14 +1710,16 @@ class Workbench(QtWidgets.QMainWindow):
             self.plotter.render()
 
     def paper_view(self):
-        self.standard_view((1, -1, 0.8), (0, 0, 1))
+        self.standard_view((1, -1, 0.8), (0, 0, 1), frame_paper=True)
 
-    def standard_view(self, direction, up):
+    def standard_view(self, direction, up, *, frame_paper=False):
         self.plotter.enable_parallel_projection()
         self.plotter.view_vector(direction, viewup=up, render=False)
         if "goal" in self.actors:
             bounds = np.asarray(self.actors["goal"].GetBounds()).reshape(3, 2)
             self.plotter.reset_camera(bounds=(bounds + (-0.04, 0.04)).ravel(), render=False)
+        if frame_paper:
+            frame_paper_geometry(self.plotter, self.actors)
         self.plotter.renderer.camera.is_set = True
         self.plotter.render()
 

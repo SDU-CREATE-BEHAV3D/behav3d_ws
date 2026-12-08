@@ -123,12 +123,13 @@ class Session:
         return [dict(record, path=Path(record["path"]).relative_to(self.output.resolve()).as_posix())
                 for record in self.scene_meshes]
 
-    def use_field(self, source):
-        """Use a saved editor field while retaining accepted DDS and environment."""
+    def use_field(self, source, *, require_editor=True):
+        """Load a saved field while retaining accepted DDS and environment."""
         source = Path(source).expanduser().resolve()
-        with np.load(source, allow_pickle=False) as data:
-            if "editor_version" not in data or int(data["editor_version"].item()) != 1:
-                raise ValueError("Select a field saved by Calculate field")
+        if require_editor:
+            with np.load(source, allow_pickle=False) as data:
+                if "editor_version" not in data or int(data["editor_version"].item()) != 1:
+                    raise ValueError("Select a field saved by Calculate field")
         inputs = self.output / "inputs"
         inputs.mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(prefix=".field-", dir=inputs) as directory:

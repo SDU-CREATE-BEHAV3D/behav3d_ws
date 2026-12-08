@@ -1,4 +1,7 @@
 """Camera snapshots and world-Z orbit gestures for the retained VTK viewport."""
+from itertools import product
+
+import numpy as np
 from vtkmodules.vtkRenderingCore import vtkCamera
 
 
@@ -13,6 +16,39 @@ def capture_camera(plotter):
 def restore_camera(plotter, snapshot):
     camera = plotter.renderer.camera
     camera.DeepCopy(snapshot)
+    camera.is_set = True
+    plotter.reset_camera_clipping_range()
+
+
+def frame_paper_geometry(plotter, actors):
+    """Center visible physical geometry in the image, including the scan base."""
+    corners = []
+    for key in ("goal", "goal_edges", "environment", "deposits", "bead_edges",
+                "phantom", "orientation_heat", "orientation_tilt"):
+        actor = actors.get(key)
+        if actor is None or not actor.GetVisibility():
+            continue
+        bounds = np.asarray(actor.GetBounds()).reshape(3, 2)
+        if np.isfinite(bounds).all() and np.all(bounds[:, 0] <= bounds[:, 1]):
+            corners.extend(product(*bounds))
+    if not corners:
+        return
+    camera = plotter.renderer.camera
+    forward = np.asarray(camera.GetDirectionOfProjection())
+    right = np.cross(forward, camera.GetViewUp())
+    right /= np.linalg.norm(right)
+    up = np.cross(right, forward)
+    points = np.asarray(corners)
+    projected = points @ np.c_[right, up]
+    low, high = projected.min(axis=0), projected.max(axis=0)
+    focal = np.asarray(camera.focal_point)
+    shift = np.c_[right, up] @ ((low + high) / 2 - focal @ np.c_[right, up])
+    camera.position = np.asarray(camera.position) + shift
+    camera.focal_point = focal + shift
+    width, height = plotter.renderer.GetSize()
+    aspect = max(width, 1) / max(height, 1)
+    required_scale = .5 * max(high[1] - low[1], (high[0] - low[0]) / aspect) * 1.12
+    camera.parallel_scale = max(camera.parallel_scale, required_scale)
     camera.is_set = True
     plotter.reset_camera_clipping_range()
 
