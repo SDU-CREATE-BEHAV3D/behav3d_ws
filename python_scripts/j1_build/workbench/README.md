@@ -563,12 +563,22 @@ restore their original appearance until **Apply Arctic style** is pressed.
   An operation already in progress finishes normally.
 - **Export** saves the combined scan, DDS surface, NPZ checkpoint, history and
   cumulative target YAML and viewport screenshot without closing the session.
-- **Save captures** saves `paper.png`, `front.png` and `top.png` in a new
-  `captures/cycle_XXXX_<timestamp>_<unique>/` folder inside the current session
-  output. Captures use the current viewport size, visible layers and appearance,
-  including the batch preview when enabled. The original camera is restored
-  afterward. Repeated captures never overwrite earlier sets and do not export
-  simulation checkpoints or meshes.
+- **Save captures** opens a dialog with **Current view**, **Front**, **Top** and
+  **Paper** checkboxes, **Transparent background**, and a **Resolution scale**
+  from 1x to 8x (default 2x). The dialog shows the resulting pixel dimensions;
+  scaling keeps the viewport aspect ratio and camera framing. At least one
+  view must be selected. The selected views become `current.png`, `front.png`,
+  `top.png` and/or `paper.png` in a new
+  `captures/cycle_XXXX_<timestamp>_<unique>/` folder inside the session output.
+  Current view is captured before any standard view is applied. Visible layers
+  and appearance are retained, and the original camera is restored afterward.
+  RGBA PNGs contain a transparent background when enabled; otherwise they use
+  the viewport background. No simulation checkpoints or meshes are exported.
+  Options are remembered automatically when Save is pressed, in
+  `user_defaults_captures.json` beside the startup preferences. They survive
+  new sessions and opening states without requiring **Save defaults**. Cancel
+  leaves the stored choices unchanged. Export's viewport PNG uses the last
+  selected transparency option.
 - Camera and layer settings persist between batches. **Paper view / frame scene**
   enables orthographic projection and centers the visible physical scene,
   including the scan base, accepted beads and visible batch preview. It keeps

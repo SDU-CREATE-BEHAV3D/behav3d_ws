@@ -13,6 +13,7 @@ from pyvistaqt import QtInteractor
 
 from lib_scalar.viz_dds import attach_viewer, add_colored_point_cloud, add_line_segments
 from .config import Parameters, SimulationOptions, DisplayOptions
+from .captures import CaptureDialog, load_capture_options, save_capture_options
 from .session import Session
 from .appearance import arctic_display, configure_studio_lighting, set_contact_shading, surface_material
 from .navigation import capture_camera, configure_navigation, restore_camera, frame_paper_geometry
@@ -157,6 +158,8 @@ class Workbench(QtWidgets.QMainWindow):
         self.controls = {}
         self.layers = {}
         self.preferences_path = Path(preferences_path)
+        self.capture_preferences_path = self.preferences_path.with_name(self.preferences_path.stem + "_captures.json")
+        self.capture_options = load_capture_options(self.capture_preferences_path)
         self.preferences_error = None
         try:
             saved = load_defaults(self.preferences_path)
@@ -166,6 +169,9 @@ class Workbench(QtWidgets.QMainWindow):
         self.parameter_defaults = options_from_dict(Parameters, saved.get("parameters", {}))
         self.simulation_defaults = options_from_dict(SimulationOptions, saved.get("simulation", {}))
         self.display_defaults = options_from_dict(DisplayOptions, saved.get("display", {}))
+        if not self.capture_preferences_path.exists():
+            self.capture_options = replace(self.capture_options,
+                transparent=saved.get("display", {}).get("capture_transparent_background", True))
         if not saved.get("display"):
             self.display_defaults = arctic_display(self.display_defaults)
         self.startup_camera = saved.get("camera")
@@ -204,7 +210,7 @@ class Workbench(QtWidgets.QMainWindow):
         self.load_sequence_button.setToolTip("Load a precomputed goal/sequence NPZ. Retains accepted beads and the environment; does not recalculate the sequence field.")
         self.field_editor_button = self.button("Calculate field…", self.choose_field_editor, storage)
         self.captures_button = self.button("Save captures", self.save_captures, storage)
-        self.captures_button.setToolTip("Save Paper, Front and Top PNGs in the session captures folder, keeping current layers and appearance.")
+        self.captures_button.setToolTip("Choose views, transparent background and resolution. Capture options are remembered between sessions.")
         storage.addStretch()
         layout.addLayout(storage)
         self.status = QtWidgets.QLabel("Loading session…")
@@ -1146,7 +1152,8 @@ class Workbench(QtWidgets.QMainWindow):
         elif action == "export":
             try:
                 self.plotter.render_window.MakeCurrent()
-                self.plotter.screenshot(str(result["extra"] / "viewport.png"))
+                self.plotter.screenshot(str(result["extra"] / "viewport.png"),
+                    transparent_background=self.capture_options.transparent, return_img=False)
             except Exception as exc:
                 self.log.appendPlainText(f"Screenshot: {exc}")
             self.log.appendPlainText(f"Exported: {result['extra']}")
@@ -1687,6 +1694,18 @@ class Workbench(QtWidgets.QMainWindow):
     def save_captures(self):
         if self.busy or not self.initialized:
             return
+        dialog = CaptureDialog(self.capture_options, self.plotter.window_size, self)
+        if dialog.exec() != QtWidgets.QDialog.Accepted:
+            return
+        self.capture_options = dialog.options()
+        try:
+            save_capture_options(self.capture_preferences_path, self.capture_options)
+        except OSError as exc:
+            self.log.appendPlainText(f"Could not save capture preferences: {exc}")
+        return self._save_capture_views(self.capture_options)
+
+    def _save_capture_views(self, options):
+        options.validate()
         camera = capture_camera(self.plotter)
         destination = None
         try:
@@ -1694,14 +1713,21 @@ class Workbench(QtWidgets.QMainWindow):
             root.mkdir(exist_ok=True)
             prefix = f"cycle_{self.latest['cycle']:04d}_{datetime.now():%Y%m%d-%H%M%S}_"
             destination = Path(tempfile.mkdtemp(prefix=prefix, dir=root))
-            views = (("paper", self.paper_view),
+            # Capture the user's camera before applying any standard view.
+            views = (("current", lambda: None),
                      ("front", lambda: self.standard_view((0, -1, 0), (0, 0, 1))),
-                     ("top", lambda: self.standard_view((0, 0, 1), (0, 1, 0))))
+                     ("top", lambda: self.standard_view((0, 0, 1), (0, 1, 0))),
+                     ("paper", self.paper_view))
+            names = []
             for name, apply_view in views:
+                if not getattr(options, name):
+                    continue
                 apply_view()
                 self.plotter.render_window.MakeCurrent()
-                self.plotter.screenshot(str(destination / f"{name}.png"), return_img=False)
-            self.log.appendPlainText(f"Saved Paper, Front and Top captures: {destination}")
+                self.plotter.screenshot(str(destination / f"{name}.png"),
+                    transparent_background=options.transparent, scale=options.scale, return_img=False)
+                names.append(name)
+            self.log.appendPlainText(f"Saved captures ({', '.join(names)}, {options.scale}x): {destination}")
             return destination
         except Exception as exc:
             self.log.appendPlainText(f"Capture failed: {exc}" + (f" · folder: {destination}" if destination else ""))
