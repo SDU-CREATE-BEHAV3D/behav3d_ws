@@ -2,6 +2,7 @@
 import numpy as np
 import pyvista as pv
 from PySide6 import QtCore, QtWidgets
+from vtkmodules.vtkRenderingCore import vtkCellPicker
 
 from .navigation import configure_navigation
 
@@ -46,12 +47,15 @@ class ScaleControls:
 
 
 class PlacementGizmo(QtCore.QObject):
-    def __init__(self, plotter, actor, vertices, callback):
+    def __init__(self, plotter, actor, vertices, callback, *, allow_scale=True, handle_picker=False):
         super().__init__(plotter.interactor)
         self.plotter, self.actor, self.callback = plotter, actor, callback
         self.center = np.asarray(vertices).mean(0)
         self.drag = None
         self.closed = False
+        self.allow_scale = allow_scale
+        self.previous_picker = plotter.iren.interactor.GetPicker() if handle_picker else None
+        self.handle_picker = None
         self.scale_actor = plotter.add_mesh(pv.Cube(), color="#c64c99", lighting=False,
             reset_camera=False, render=False)
         self.scale_actor.SetUseBounds(False)
@@ -59,9 +63,20 @@ class PlacementGizmo(QtCore.QObject):
             reset_camera=False, render=False) for color in ("#dd504e", "#45a35e", "#4e81d5")]
         for handle in self.axis_scale_actors:
             handle.SetUseBounds(False)
+        for handle in [self.scale_actor, *self.axis_scale_actors]:
+            handle.SetVisibility(allow_scale)
         matrix = actor.user_matrix
         origin = self.center @ matrix[:3, :3].T + matrix[:3, 3]
         self.native = plotter.add_affine_transform_widget(actor, origin=tuple(origin), release_callback=self.released)
+        if handle_picker:
+            # Hardware selection fails with some SSAO render passes. Pick only
+            # handle triangles on the CPU, independent of scene occlusion.
+            self.handle_picker = vtkCellPicker()
+            self.handle_picker.SetTolerance(.005)
+            self.handle_picker.PickFromListOn()
+            for handle in self.native._arrows + self.native._circles:
+                self.handle_picker.AddPickList(handle)
+            plotter.iren.interactor.SetPicker(self.handle_picker)
         plotter.interactor.installEventFilter(self)
         self.sync(matrix)
         configure_navigation(plotter, "Rhino")
@@ -103,6 +118,8 @@ class PlacementGizmo(QtCore.QObject):
         return self.display_position(actor.position)
 
     def eventFilter(self, watched, event):
+        if not self.allow_scale:
+            return False
         kind = event.type()
         if kind == QtCore.QEvent.Type.MouseButtonPress and event.button() == QtCore.Qt.LeftButton:
             position = np.array([event.position().x(), event.position().y()])
@@ -146,6 +163,8 @@ class PlacementGizmo(QtCore.QObject):
         self.closed = True
         self.plotter.interactor.removeEventFilter(self)
         self.native.remove()
+        if self.handle_picker is not None:
+            self.plotter.iren.interactor.SetPicker(self.previous_picker)
         self.plotter.remove_actor(self.scale_actor, render=False)
         for actor in self.axis_scale_actors:
             self.plotter.remove_actor(actor, render=False)

@@ -14,10 +14,10 @@ server is required. Optional collision checking uses `python-fcl` and `pycollada
 included in the requirements. Production text and the UI
 are in English, including numeric formatting.
 
-## Launch from the repository root
+## Launch from any PowerShell directory
 
 ```powershell
-.\python_scripts\j1_build\run_workbench.cmd
+& "C:\Users\luh\.codex\.chatgpt-projects\g-p-6ad757565ed48191b7bb8407af97751a\behav3d_sim\run_workbench.cmd"
 ```
 
 The existing `run_simulation.cmd` launcher retains the reference loop.
@@ -110,6 +110,18 @@ As in existing modes, YAML target Z also orients the bead in DDS; tool and
 material axes have not yet been separated. Saved target axes and parameters
 are used by state/history playback. Existing modes remain unchanged.
 
+### Load a precomputed sequence field
+
+Use **Load sequence field...** in the top toolbar to select a saved field NPZ.
+The file supplies the goal geometry, placement and existing sequence scalars;
+loading does not recalculate its sequence heat. Both current editor exports
+and legacy field-state NPZ files are accepted. Invalid/incomplete files fail
+before replacing the active field. The operation retains accepted beads and
+the environment, invalidates the preview and calculates a fresh orientation
+field on its next use. Width-field mode resets to fixed width when the goal
+changes, as with Save and use in the field editor. **Save defaults** retains
+the newly loaded input for the next launch.
+
 ### Occupied-vertex heat orientation (comparison)
 
 Select **Mode: contour_heat_lift**; the mode identifier is retained for existing
@@ -119,8 +131,24 @@ infinity) are excluded. This uses the existing vertical-clearance phi model,
 not a new DDS voxel-occupancy query. No contour sampling or nearest-vertex
 snapping is used to select these heat seeds. The implementation is isolated in
 `heat_orientation.py`; the original sequence field still selects candidates.
+Each update starts from a vertex temperature distribution at `t = 0`:
+occupied vertices are **1** and all other vertices are **0**. Optional active
+open-edge seeds use their configured initial temperature (default **-1**).
+The scalar diffusion operation of Potpourri3D's `MeshVectorHeatSolver` receives
+**every vertex**, including the zeros. It diffuses the signed values and an
+all-ones indicator and divides the results, as defined by its
+[Vector Heat Method scalar extension](https://geometry-central.net/surface/algorithms/vector_heat_method/#scalar-extension).
+The result is a diffused temperature field, not a normalized distance field.
+There is no distance/Poisson reconstruction, scalar min-max normalization, or
+post-solve overwrite of seed values. These are initial temperatures, not fixed
+Dirichlet boundary conditions.
+
+Axes follow **negative temperature gradients** (hot to cold), so an occupied
+region at 1 sends axes toward the initially cooler available surface. Cold
+open-edge seeds can attract this flow toward the goal boundary.
 **Heat time coefficient** defaults to 2000 and **Vector smoothing steps** to 8.
-Set smoothing to 0 to inspect raw heat gradients. Smoothing averages tangent
+The coefficient controls diffusion time (`t_coef * mean_edge_length**2`);
+set smoothing to 0 to inspect raw heat-flow directions. Smoothing averages tangent
 vectors on the available side. Scalar values are not
 changed by vector smoothing, and heat solvers are cached per goal/coefficient.
 
@@ -138,7 +166,7 @@ the goal automatically calculates a new field because its mesh may differ.
 A calculation with no occupied vertices remains held as an undefined field
 until updated; undefined axes fall back to the legacy direction. Unseeded
 connected components are excluded. A fully occupied component has a constant
-field and no available direction.
+temperature of 1 and no available direction.
 
 Each calculation stores one compact NPZ in session inputs, shared by subsequent
 cycles, with its version and calculation settings recorded in history. Only
@@ -146,8 +174,9 @@ the current field stays cached in memory. Save/open state preserves the exact
 held scalar, vectors, seeds and display mask without solving them again.
 The look-ahead operation and its control have been removed. Older settings
 ignore that parameter. A previously saved field remains held as recorded;
-the panel asks for Update if its snapshot includes look-ahead, and the next
-manual or automatic recalculation uses only local vector smoothing.
+the panel asks for Update if its snapshot uses an older calculation method or
+includes look-ahead. The next manual or automatic recalculation uses the initial
+temperature distribution and local vector smoothing.
 
 By default **Use field for source displacement** is on: sample the field at
 the contour source, apply the optional world-Z cone, and displace by bead height
@@ -161,12 +190,73 @@ unclamped smoothed field, mapped seeds, and scalar distribution. They are
 cleared when switching modes. Seeds are hidden by default and can be enabled
 independently in the layer list. Previously saved fields with contour seeds stay
 held when opened; the panel identifies them and asks for Update to use occupied
-vertices. The heat distance is still an approximation and vector averaging and
+vertices. The temperature diffusion is still an approximation and vector averaging and
 final barycentric interpolation can still produce local artifacts. This is a
 comparison mode. The shared collision filter is available independently.
 Saved defaults and states retain both modes and their separate parameters.
 
+#### Goal open-edge outline (display only)
+
+**Goal open edges** draws a dark-gray outline around topological boundary
+edges (edges incident to exactly one triangle). It starts disabled and remains
+independent of the triangle wireframe, scalar colors and cold-seed selection.
+It neither modifies the mesh nor changes raycasting or target generation.
+
+#### Orientation vector spacing (display only)
+
+**Vector length (mm)** defaults to **14.4 mm**, 10% shorter than the earlier
+16 mm arrows. It changes glyph size only. **Vector display spacing (mm)**
+defaults to **15 mm** and changes live. A small
+greedy KDTree filter retains active vertices with valid, nonzero field vectors
+and excludes neighboring arrow origins within the configured **3D distance**.
+A fixed goal-wide random order keeps redraws reproducible and avoids patterns
+from mesh vertex indices. The previous index-stride/approximately-400-arrow
+limit is replaced by this distance control. Larger spacing shows fewer arrows.
+
+Arrows still use existing vertex vectors; no interpolation or field solve is
+needed. This is a minimum separation rather than an exact lattice. Nearby
+surface sheets can suppress each other's arrows because the distance is
+Euclidean, not geodesic. The setting is retained by Save defaults and Save state
+and changes no candidates, targets or simulation geometry.
+
+#### Orientation tilt colors (display only)
+
+Enable **Orientation field · tilt colors** in the layer list for an alternative
+view of the held field. It colors the angle to world +Z with the reference's
+turquoise–white–violet palette: negative tilt, vertical, positive tilt. The
+legend defaults to **-45 / 0 / +45 degrees**. **Tilt color range (+/-)** changes
+that symmetric range; larger magnitudes use the end colors. The range and layer
+visibility are retained by Save defaults and Save state.
+
+The angle magnitude includes all three vector components. Its sign follows the
+goal's dominant horizontal PCA axis, with the largest world component positive:
++X for an XZ wall, +Y for a YZ wall. It is independent of the camera and face
+winding. Zero/undefined vectors are omitted. These are the same held field
+vectors shown by the arrows, before per-target cone and collision adjustments.
+The original arrows remain independently available. Heat and tilt surfaces
+switch each other off to avoid overlapping scalar colors on the same triangles.
+This changes display only: no field solve, candidate generation or DDS update.
+
+#### Active open-edge seeds
+
+In **Occupied heat orientation**, **Use active open-edge seeds** assigns a
+custom **initial temperature** to topological boundary vertices with finite
+`phi > 0`. The checkbox defaults to off; **Open-edge seed value** defaults to
+**-1**. Occupied boundary vertices retain their initial value of 1.
+Unknown/no-hit vertices are excluded from both seed sets.
+
+All remaining vertices start at 0. The signed initial values participate in
+Vector Heat Method scalar diffusion, so changing the boundary temperature
+influences the surrounding field. The values at seeds are allowed to evolve;
+they are not reset to 1 or -1 after diffusion. Vectors follow `-gradient(T)`,
+then the existing vector smoothing and orientation cone apply. The sequence
+field and its source priorities are unchanged. Changes follow the existing
+held-field policy: press **Update orientation field** or wait for the next
+enabled per-cycle update. Save defaults / Save state retain the controls and
+the actual field; the heat display range includes the initial seed values.
+
 ### Optional tool collision checking
+
 
 For inspection, enable **Layers → Collision checks · tool phantom**. The
 **Collision debug · display only** panel selects a source candidate and each
@@ -231,6 +321,36 @@ Controls:
   stop at endpoints; closed curves wrap without duplicate samples. A junction
   with no unique continuation is not traversed, and nearby disconnected lines
   are never used as neighbors.
+
+**Goal escape · contour heat lift** is an optional rescue, off by default. It
+requires `contour_heat_lift` and **Use field for source displacement**. After
+the nominal endpoint and on-goal angular search fail, nearby contour samples
+must have opposed, mutually converging **unclamped** orientation-field vectors
+on the same goal component. Distant, parallel or diverging fronts do not trigger
+the rescue. The search tilts the nominal tool axis toward both signs of the
+local goal normal, using the existing **Angular step** and **Maximum deviation**.
+It also respects the shared orientation cone. The source remains anchored and
+the endpoint is recalculated one bead height along the new axis, retaining the
+top-referenced bead's base at the contour. The endpoint is not reprojected onto
+the goal. This preserves the nominal geometric contact convention; it does not
+model material stability or robot approach/retraction paths.
+
+- **Rescue converging fronts outside goal**: enable this experimental search.
+- **Front detection radius (mm)**: default 30; maximum source-to-source distance.
+- **Minimum opposing angle (degrees)**: default 120, before the cone clamp.
+- **Maximum departure from goal (mm)**: default 15; bounds the endpoint's actual
+  distance from the goal surface, independently of the angular limit.
+
+Every valid rescue pose goes through the same endpoint-only FCL tool check.
+The first clear pose is retained, subject to the existing endpoint-spacing
+filter; otherwise ordinary neighbor retries or rejection continue. Neighbor
+retries use the same rescue. **Collision checks · tool phantom** labels these
+attempts **Goal escape** and shows departure, opposing angle and front distance.
+A single **Goal escape** log line appears only when the rescue was attempted,
+with tried/recovered/kept counts. Preview events are saved in `performance.jsonl`;
+accepted cycles retain the settings and individual attempts in
+`step_XXXX/parameters.json` and `history.jsonl`. Saved defaults and `.b3dstate`
+files retain these options; older files load with rescue disabled.
 
 Each neighboring source regenerates the target with the current candidate mode,
 orientation configuration and existing target rules; a held orientation field
@@ -410,8 +530,9 @@ recomputed on `mesh/goal_field_original_mm_centered_30.obj`, using the bottom
 inverse-width map is `mesh/fields/width_field_inverse_heat_centered_30.npz`.
 `mesh/fault_region.stl` contains the updated fault region; it does not affect
 the heat field. Earlier field files remain available. The reference-loop
-launcher reads the same saved input preferences. Paper, Front and Top frame
-the active goal; Paper looks from +X/-Y and above, with world Z kept upright.
+launcher reads the same saved input preferences. Front and Top frame the active
+goal. Paper looks from +X/-Y and above, with world Z kept upright, and centers
+the visible goal, scan base and beads with a margin around their projected bounds.
 
 - `InputOptions`: `scan_mesh`, `scan_scale` and `scan_yaw` (degrees around Z).
   Use an absolute scan path or a path relative to the data/repository root,
@@ -443,6 +564,25 @@ physical shadow switch. Disable Contact shading separately when comparing it.
 There is no gamma/exposure control or tone-mapping stage at present; intensity
 and material coefficients adjust lighting rather than gamma correction.
 
+**Apply Arctic style** approximates a white CAD viewport: matte Arctic white
+beads, upper key/fill/rim lighting, a white background and pale environment,
+and blurred contact occlusion. It hides **Bead edges**, preserving the camera
+and other analysis layers. **Contact strength** scales occlusion from 0 to 1;
+**Contact radius (mm)** controls its spatial reach. The preset uses strength
+0.55, radius 18 mm, bias 0.5 mm and 128 samples. The VTK occlusion pass is
+refreshed when these controls change.
+
+A fresh workbench starts with Arctic when no saved display preferences exist.
+Existing local preferences take priority; use **Apply Arctic style** and
+**Save defaults** to switch them to Arctic.
+
+The preset changes display properties only. It does not smooth/move DDS
+vertices, recalculate candidates or change deposited material. It approximates
+the Arctic look with studio lights and screen-space occlusion; it does not add
+a path-traced ground-shadow renderer. **Save defaults** retains the style for
+the next launch; **Save state** retains it with that snapshot. Older states
+restore their original appearance until **Apply Arctic style** is pressed.
+
 - Editing a parameter pauses automatic execution, invalidates the old preview
   and prepares a new one after a 350 ms debounce.
 - **Preview** recalculates candidates without depositing material.
@@ -453,14 +593,28 @@ and material coefficients adjust lighting rather than gamma correction.
   An operation already in progress finishes normally.
 - **Export** saves the combined scan, DDS surface, NPZ checkpoint, history and
   cumulative target YAML and viewport screenshot without closing the session.
-- **Save captures** saves `paper.png`, `front.png` and `top.png` in a new
-  `captures/cycle_XXXX_<timestamp>_<unique>/` folder inside the current session
-  output. Captures use the current viewport size, visible layers and appearance,
-  including the batch preview when enabled. The original camera is restored
-  afterward. Repeated captures never overwrite earlier sets and do not export
-  simulation checkpoints or meshes.
-- Camera and layer settings persist between batches. **Paper view / frame goal**
-  enables orthographic projection and frames the goal.
+- **Save captures** opens a dialog with **Current view**, **Front**, **Top** and
+  **Paper** checkboxes, **Transparent background**, and a **Resolution scale**
+  from 1x to 8x (default 2x). The dialog shows the resulting pixel dimensions;
+  scaling keeps the viewport aspect ratio and camera framing. At least one
+  view must be selected. The selected views become `current.png`, `front.png`,
+  `top.png` and/or `paper.png` in a new
+  `captures/cycle_XXXX_<timestamp>_<unique>/` folder inside the session output.
+  Current view is captured before any standard view is applied. Visible layers
+  and appearance are retained, and the original camera is restored afterward.
+  RGBA PNGs contain a transparent background when enabled; otherwise they use
+  the viewport background. No simulation checkpoints or meshes are exported.
+  Options are remembered automatically when Save is pressed, in
+  `user_defaults_captures.json` beside the startup preferences. They survive
+  new sessions and opening states without requiring **Save defaults**. Cancel
+  leaves the stored choices unchanged. Export's viewport PNG uses the last
+  selected transparency option.
+- Camera and layer settings persist between batches. **Paper view / frame scene**
+  enables orthographic projection and centers the visible physical scene,
+  including the scan base, accepted beads and visible batch preview. It keeps
+  the current framing scale when sufficient and widens it only when needed to
+  leave a margin around the projected geometry. Debug tool/domain actors do
+  not enlarge this frame. Save captures uses the same Paper framing.
 - **Front** looks toward +Y with Z up (the XZ elevation). **Top** looks down Z
   with Y up (the XY plan). Both are orthographic and frame the goal. Rotating
   from an exact top view first moves slightly off the pole to preserve a valid
@@ -599,7 +753,7 @@ context. Manually loaded target-YAML overlays can be loaded again separately.
 - **Goal edge opacity** and **Bead edge opacity** independently control those
   overlays from 0 to 1; initial values come from `DisplayOptions`.
 - Edge visibility is independent of surface visibility, allowing wire-only views.
-- **Bead material** selects Warm white (default), Slate, Blue or Graphite.
+- **Bead material** selects Arctic white, Warm white (built-in default), Slate, Blue or Graphite.
 - Neutral key, fill and rim lighting with smooth display normals provide a
   studio appearance. **Contact shading (SSAO)** softly darkens crevices and
   contacts between beads. Its initial state comes from `DisplayOptions` and it
@@ -700,3 +854,18 @@ Tests cover non-destructive previews, caching, stale tokens, historical dimensio
 domain expansion, exports and checkpoints. The Qt smoke test checks live controls,
 acceptance, automatic stepping and export. Native-window rendering is checked
 separately because this machine's offscreen Qt platform has no OpenGL context.
+
+### Clipping plane
+
+The **Clipping plane** panel provides **Enable clipping**, **Show plane and
+gumball**, **Flip side**, **Align normal** (X/Y/Z), and **Center plane on goal**.
+Drag the gumball XYZ handles to translate the plane and its rings to rotate it.
+The cut follows the gumball while dragging. Hiding the controls keeps clipping
+active. The infinite plane clips visible scene geometry, including scan/added
+obstacles, beads, goal, contours, targets and orientation layers; domain and
+collision-debug overlays remain available for inspection. Cut faces are open.
+
+This is a renderer operation: original meshes, simulation, raycasting and
+collision checking are unchanged. The plane remains in place when cycle actors
+or visual-history meshes are replaced. Save captures and Export retain the cut
+but temporarily hide the plane and gumball, restoring the controls afterward.

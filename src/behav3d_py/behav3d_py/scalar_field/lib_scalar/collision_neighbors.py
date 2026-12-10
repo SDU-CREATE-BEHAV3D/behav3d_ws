@@ -73,7 +73,7 @@ class ContourNeighbors:
         return True
 
 
-def recover_neighbors(batch, nominal_targets, sources, widths, neighbors, build_target, checker, goal, parameters):
+def recover_neighbors(batch, nominal_targets, sources, widths, neighbors, build_target, checker, goal, parameters, escape=None):
     """Keep clear nominal sources first, then recover blocked slots in priority order."""
     kept = {int(index): [subset(batch.targets, [j]), sources[index].copy(), float(widths[index])]
             for j, index in enumerate(batch.kept_indices)}
@@ -100,7 +100,7 @@ def recover_neighbors(batch, nominal_targets, sources, widths, neighbors, build_
             if not neighbors.separated(node, source, width, [item[1] for item in entries], [item[2] for item in entries], parameters):
                 record["attempts"].append(dict(tag, checked=False, angle_deg=0., reason="Neighbor source spacing"))
                 continue
-            trial = filter_targets(targets, source[None], checker, goal, parameters)
+            trial = filter_targets(targets, source[None], checker, goal, parameters, escape)
             record["attempts"].extend(dict(item, **tag) for item in trial.statistics["candidates"][0]["attempts"])
             if not trial.targets.count:
                 continue
@@ -112,16 +112,18 @@ def recover_neighbors(batch, nominal_targets, sources, widths, neighbors, build_
             kept[index] = [trial.targets, source, float(width)]
             chosen = trial.statistics["candidates"][0]
             record.update(accepted=True, reason=f"Recovered at contour neighbor {step:+d}",
-                          angle_deg=chosen["angle_deg"], neighbor_step=int(step), selected_source=source.tolist())
+                          angle_deg=chosen["angle_deg"], neighbor_step=int(step), selected_source=source.tolist(),
+                          goal_escape=chosen.get("goal_escape", False))
             recovered += 1
             break
     indices = np.array(sorted(kept), int)
     targets = (OrientedLineTargets(*(np.concatenate([getattr(kept[i][0], name) for i in indices])
                 for name in ("start_points", "end_points", "start_z_dirs", "end_z_dirs")))
                if len(indices) else subset(nominal_targets, []))
+    from .goal_escape import escape_statistics
     statistics = dict(batch.statistics, rejected=len(records) - len(indices), neighbor_sources_tried=neighbor_checks,
         neighbor_recovered=recovered, pose_checks=batch.statistics["pose_checks"] + checker.pose_checks - pose_checks,
-        rotated=sum(r["accepted"] and r["angle_deg"] != 0 for r in records))
+        rotated=sum(r["accepted"] and r["angle_deg"] != 0 for r in records), **escape_statistics(records))
     return CollisionBatch(targets, indices, statistics,
         np.array([kept[i][1] for i in indices]).reshape(-1, 3), np.array([kept[i][2] for i in indices]))
 

@@ -91,11 +91,22 @@ class TargetPipeline:
                     self.heat_orientation_solver = HeatOrientation(pose.field_vertices_world, self.field_faces, parameters.orientation_heat_t)
                     self.heat_orientation_key = key
                 computed = self.heat_orientation_solver.solve(pose.phi,
-                    parameters.orientation_smoothing)
+                    parameters.orientation_smoothing,
+                    boundary_seeds=parameters.orientation_boundary_seeds,
+                    boundary_seed_value=parameters.orientation_boundary_seed_value)
                 version = uuid.uuid4().hex
                 metadata = dict(source="Occupied goal vertices (finite phi <= 0)", seed_source="occupied_vertices", field_version=version,
                     field_sha256=goal_key, updated_at_cycle=cycle, seed_count=len(computed.seeds),
-                    heat_time=parameters.orientation_heat_t, smoothing_iterations=parameters.orientation_smoothing, smoothing_strength=.5)
+                    heat_time=parameters.orientation_heat_t, smoothing_iterations=parameters.orientation_smoothing, smoothing_strength=.5,
+                    calculation="vector_heat_initial_temperature_v1", initial_occupied_temperature=1.,
+                    initial_other_temperature=0., vector_direction="negative_temperature_gradient")
+                extra = self.heat_orientation_solver.boundary_vertices
+                metadata.update(boundary_seeds_enabled=parameters.orientation_boundary_seeds,
+                    boundary_seed_value=parameters.orientation_boundary_seed_value,
+                    boundary_seed_count=int(np.count_nonzero(np.isfinite(pose.phi[extra]) & (pose.phi[extra] > 0))) if parameters.orientation_boundary_seeds else 0)
+                if parameters.orientation_boundary_seeds:
+                    metadata.update(source="Occupied goal vertices plus active open-edge vertices",
+                                    seed_source="occupied_vertices_and_open_edges")
                 self.held_orientation, self.held_orientation_metadata = computed, metadata
             orientation_field = self.held_orientation
             if parameters.orientation_field_displacement:
@@ -161,14 +172,28 @@ class TargetPipeline:
         collision_inputs = dict(tool.metadata, backend="FCL triangle BVH + watertight containment",
                                 scope="Current scan, accepted beads and added scene meshes; bead-generating endpoint pose only",
                                 evaluation="endpoint")
-        batch = filter_targets(targets, sources[keep], self.collision_checker, self.collision_goal, parameters)
+        escape = None
+        escape_active = (parameters.collision_goal_escape_enabled and parameters.mode == "contour_heat_lift"
+                         and parameters.orientation_field_displacement and orientation_field is not None)
+        if escape_active:
+            from .goal_escape import GoalEscape
+            from .contour_sampling import resample_contour
+            samples = resample_contour(contour.contour_points, contour.contour_lines, parameters.source_spacing_mm * .001).source_points
+            zeros = np.zeros_like(samples)
+            base = OrientedLineTargets(samples, samples, zeros, zeros)
+            vectors = self.heat_orientation_solver.orient(base, orientation_field, False).end_z_dirs
+            escape = GoalEscape(self.collision_goal, samples, vectors)
+        collision_inputs["goal_escape"] = dict(enabled=parameters.collision_goal_escape_enabled, active=escape_active,
+            radius_mm=parameters.collision_goal_escape_radius_mm, opposition_deg=parameters.collision_goal_escape_opposition_deg,
+            max_offset_mm=parameters.collision_goal_escape_max_offset_mm)
+        batch = filter_targets(targets, sources[keep], self.collision_checker, self.collision_goal, parameters, escape)
         if parameters.collision_retry_neighbors and batch.statistics["rejected"]:
             from .collision_neighbors import ContourNeighbors, recover_neighbors, build_neighbor_target
             neighbors = ContourNeighbors(contour.contour_points, contour.contour_lines, parameters.source_spacing_mm * .001)
             def build(source):
                 return build_neighbor_target(self, source, parameters, pose, field_widths, contour_orientation, orientation_field)
             batch = recover_neighbors(batch, targets, sources[keep], widths, neighbors, build,
-                                      self.collision_checker, self.collision_goal, parameters)
+                                      self.collision_checker, self.collision_goal, parameters, escape)
         source_indices = keep.copy()
         selected_sources = batch.sources if batch.sources is not None else sources[keep][batch.kept_indices]
         widths = batch.bead_widths if batch.bead_widths is not None else widths[batch.kept_indices]
@@ -188,6 +213,8 @@ class TargetPipeline:
                     record["reason"] = "Removed by endpoint spacing after collision search"
             else:
                 record["retained"] = False
+        statistics["goal_escape_retained"] = sum(r["retained"] and r.get("goal_escape", False)
+                                                 for r in statistics["candidates"])
         metadata["collision"] = dict(collision_inputs, statistics=statistics)
         return filtered, keep[final_keep], widths[final_keep], statistics, selected_sources[final_keep]
 

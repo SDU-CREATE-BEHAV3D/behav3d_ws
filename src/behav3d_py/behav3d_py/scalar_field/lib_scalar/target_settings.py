@@ -11,6 +11,8 @@ class TargetSettings:
     orientation_smoothing: int = 8
     orientation_field_displacement: bool = True
     orientation_auto_update: bool = False
+    orientation_boundary_seeds: bool = False
+    orientation_boundary_seed_value: float = -1.0
     source_spacing_mm: float = 3.0
     count: int = 7
     source_separation_mm: float = 38.0
@@ -36,6 +38,10 @@ class TargetSettings:
     collision_max_angle_deg: float = 30.0
     collision_retry_neighbors: bool = False
     collision_neighbors_per_side: int = 2
+    collision_goal_escape_enabled: bool = False
+    collision_goal_escape_radius_mm: float = 30.0
+    collision_goal_escape_opposition_deg: float = 120.0
+    collision_goal_escape_max_offset_mm: float = 15.0
 
     orient_with_tangent: bool | None = None
     fixed_z_dir: tuple = (0., 0., 1.)
@@ -76,6 +82,10 @@ class TargetSettings:
             raise ValueError("Invalid collision clearance or angular search limits")
         if not 1 <= self.collision_neighbors_per_side <= 100 or int(self.collision_neighbors_per_side) != self.collision_neighbors_per_side:
             raise ValueError("Neighbor count must be an integer between 1 and 100 per side")
+        if (self.collision_goal_escape_radius_mm <= 0
+                or not 90 <= self.collision_goal_escape_opposition_deg <= 180
+                or self.collision_goal_escape_max_offset_mm < 0):
+            raise ValueError("Invalid goal escape radius, opposition angle or maximum offset")
 
 
 

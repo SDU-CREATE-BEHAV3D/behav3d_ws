@@ -13,12 +13,15 @@ from pyvistaqt import QtInteractor
 
 from lib_scalar.viz_dds import attach_viewer, add_colored_point_cloud, add_line_segments
 from .config import Parameters, SimulationOptions, DisplayOptions
+from .captures import CaptureDialog, load_capture_options, save_capture_options
+from .clipping import ClippingPlane
 from .session import Session
-from .appearance import configure_studio_lighting, set_contact_shading, surface_material
-from .navigation import capture_camera, configure_navigation, restore_camera
+from .appearance import arctic_display, configure_studio_lighting, set_contact_shading, surface_material
+from .navigation import capture_camera, configure_navigation, restore_camera, frame_paper_geometry
 from .telemetry import event
 from .target_frames import AXIS_COLORS, frame_glyphs, select_target_frames
 from .target_history import load_frame_yaml
+from .orientation_display import TILT_CMAP, TILT_TITLE, signed_vertical_tilt, spaced_vector_indices, open_edge_indices
 from .preferences import (DEFAULTS_PATH, load_defaults, options_from_dict, save_defaults,
                           camera_settings, apply_camera_settings)
 from .state import save_state, load_state
@@ -81,7 +84,7 @@ class Worker(QtCore.QObject):
                 extra = self.session.move_scene_mesh(job["mesh_index"], job["mesh_transform"])
                 preview = None
             elif action == "use_field":
-                extra = self.session.use_field(job["field_path"])
+                extra = self.session.use_field(job["field_path"], require_editor=job.get("require_editor", True))
                 self.paths.update(field_path=self.session.fixed_field_path,
                                   original_path=self.session.original_field_path)
                 preview = None
@@ -156,6 +159,8 @@ class Workbench(QtWidgets.QMainWindow):
         self.controls = {}
         self.layers = {}
         self.preferences_path = Path(preferences_path)
+        self.capture_preferences_path = self.preferences_path.with_name(self.preferences_path.stem + "_captures.json")
+        self.capture_options = load_capture_options(self.capture_preferences_path)
         self.preferences_error = None
         try:
             saved = load_defaults(self.preferences_path)
@@ -165,6 +170,11 @@ class Workbench(QtWidgets.QMainWindow):
         self.parameter_defaults = options_from_dict(Parameters, saved.get("parameters", {}))
         self.simulation_defaults = options_from_dict(SimulationOptions, saved.get("simulation", {}))
         self.display_defaults = options_from_dict(DisplayOptions, saved.get("display", {}))
+        if not self.capture_preferences_path.exists():
+            self.capture_options = replace(self.capture_options,
+                transparent=saved.get("display", {}).get("capture_transparent_background", True))
+        if not saved.get("display"):
+            self.display_defaults = arctic_display(self.display_defaults)
         self.startup_camera = saved.get("camera")
         self.setStyleSheet("""
             QMainWindow, QWidget { background: #f5f6f8; color: #26323e; font-size: 12px; }
@@ -197,17 +207,19 @@ class Workbench(QtWidgets.QMainWindow):
         self.save_defaults_button = self.button("Save defaults", self.save_current_defaults, storage)
         self.save_state_button = self.button("Save state…", self.choose_save_state, storage)
         self.open_state_button = self.button("Open state…", self.choose_open_state, storage)
+        self.load_sequence_button = self.button("Load sequence field…", self.choose_sequence_field, storage)
+        self.load_sequence_button.setToolTip("Load a precomputed goal/sequence NPZ. Retains accepted beads and the environment; does not recalculate the sequence field.")
         self.field_editor_button = self.button("Calculate field…", self.choose_field_editor, storage)
         self.captures_button = self.button("Save captures", self.save_captures, storage)
-        self.captures_button.setToolTip("Save Paper, Front and Top PNGs in the session captures folder, keeping current layers and appearance.")
+        self.captures_button.setToolTip("Choose views, transparent background and resolution. Capture options are remembered between sessions.")
         storage.addStretch()
         layout.addLayout(storage)
         self.status = QtWidgets.QLabel("Loading session…")
         self.status.setStyleSheet("padding: 7px; background: #e8edf3; border-radius: 4px;")
         layout.addWidget(self.status)
         self.plotter = QtInteractor(container, off_screen=off_screen, lighting="light kit")
-        self.plotter.set_background("#fafafa")
-        configure_studio_lighting(self.plotter)
+        self.plotter.set_background(self.display_defaults.background_color)
+        configure_studio_lighting(self.plotter, settings=self.display_defaults)
         self.overlay = attach_viewer(self.plotter)
         layout.addWidget(self.plotter.interactor, stretch=1)
         timeline = QtWidgets.QHBoxLayout()
@@ -368,6 +380,19 @@ class Workbench(QtWidgets.QMainWindow):
             "After the original source's angular search fails, try -1, +1, -2, +2, etc. on the same sampled contour branch. Source sampling step controls the distance between neighbors.")
         self.controls["collision_retry_neighbors"].toggled.connect(self.controls["collision_neighbors_per_side"].setEnabled)
         self.controls["collision_neighbors_per_side"].setEnabled(self.controls["collision_retry_neighbors"].isChecked())
+        self.goal_escape_group = QtWidgets.QGroupBox("Goal escape · contour heat lift")
+        details.addRow(self.goal_escape_group)
+        escape_form = QtWidgets.QFormLayout(self.goal_escape_group)
+        self._check(escape_form, "Rescue converging fronts outside goal", "collision_goal_escape_enabled", False)
+        for label, name, value, low, high in (
+            ("Front detection radius (mm)", "collision_goal_escape_radius_mm", 30., .1, 200),
+            ("Minimum opposing angle (degrees)", "collision_goal_escape_opposition_deg", 120., 90, 180),
+            ("Maximum departure from goal (mm)", "collision_goal_escape_max_offset_mm", 15., 0, 100)):
+            self._number(escape_form, label, name, value, low, high)
+        note = QtWidgets.QLabel("Requires heat-field source displacement. After on-goal search fails at converging fronts, tilt toward both goal normals using the angular step and maximum deviation above. The source stays anchored; endpoints may leave the goal within the departure limit. The orientation cone and endpoint tool check still apply.")
+        note.setWordWrap(True)
+        escape_form.addRow(note)
+        self.controls["collision_goal_escape_enabled"].toggled.connect(self.sync_goal_escape_controls)
         self.controls["collision_enabled"].toggled.connect(self.collision_group.setEnabled)
         self.collision_group.setEnabled(self.controls["collision_enabled"].isChecked())
         self.orientation_group = QtWidgets.QGroupBox("Contour tangent orientation · experimental")
@@ -383,12 +408,20 @@ class Workbench(QtWidgets.QMainWindow):
         self.heat_orientation_group = QtWidgets.QGroupBox("Occupied heat orientation · comparison")
         column.addWidget(self.heat_orientation_group)
         heat_form = QtWidgets.QFormLayout(self.heat_orientation_group)
-        note = QtWidgets.QLabel("Seeds are occupied goal vertices with finite phi <= 0. Hold the field until Update orientation field, or enable automatic updates for each cycle. Calculation settings apply on update; source displacement and the cone apply immediately.")
+        note = QtWidgets.QLabel("Initial temperature: occupied vertices = 1, all others = 0. Optionally assign active open-edge vertices a custom initial value. Vector Heat Method scalar diffusion produces the field; vectors follow hot-to-cold flow. Calculation settings apply on Update orientation field or the next automatic update; source displacement and the cone apply immediately.")
         note.setWordWrap(True)
         heat_form.addRow(note)
         self._number(heat_form, "Heat time coefficient", "orientation_heat_t", 2000., .001, 1000000.)
         self._number(heat_form, "Vector smoothing steps", "orientation_smoothing", 8, 0, 50)
+        self._check(heat_form, "Use active open-edge seeds", "orientation_boundary_seeds", False)
+        self._number(heat_form, "Open-edge seed value", "orientation_boundary_seed_value", -1., -1000., 1000., decimals=3).setToolTip(
+            "Initial temperature at active open-edge vertices (finite phi > 0), before diffusion. Occupied vertices start at 1; all others start at 0. Temperatures evolve during the solve and are not pinned afterward. Apply with Update orientation field.")
+        self.controls["orientation_boundary_seeds"].toggled.connect(self.controls["orientation_boundary_seed_value"].setEnabled)
+        self.controls["orientation_boundary_seed_value"].setEnabled(self.controls["orientation_boundary_seeds"].isChecked())
         self._check(heat_form, "Use field for source displacement", "orientation_field_displacement", True)
+        self.controls["orientation_field_displacement"].toggled.connect(self.sync_goal_escape_controls)
+        self.controls["mode"].currentTextChanged.connect(self.sync_goal_escape_controls)
+        self.sync_goal_escape_controls()
         self._check(heat_form, "Auto-update every cycle", "orientation_auto_update", False)
         self.update_orientation_button = QtWidgets.QPushButton("Update orientation field")
         self.update_orientation_button.clicked.connect(self.update_orientation_field)
@@ -441,6 +474,7 @@ class Workbench(QtWidgets.QMainWindow):
         form = self._group(column, "Layers · display only")
         for key, label, visible in [
             ("goal", "Goal and scalar field", True), ("goal_edges", "Goal edges", False),
+            ("goal_boundary", "Goal open edges", False),
             ("environment", "Environment · scan + added meshes", True),
             ("deposits", "Bead surface", True), ("bead_edges", "Bead edges", False),
             ("domain", "DDS domain", False), ("contour", "Phi contour", True),
@@ -451,6 +485,7 @@ class Workbench(QtWidgets.QMainWindow):
             ("orientation_field_vectors", "Orientation field · vectors", True),
             ("orientation_field_seeds", "Orientation field · seeds", False),
             ("orientation_heat", "Orientation field · heat", False),
+            ("orientation_tilt", "Orientation field · tilt colors", False),
             ("phantom", "DDS phantom", True),
             ("sources", "Source samples", True), ("candidates", "Candidates", True),
             ("paths", "Paths", False), ("last", "Last batch · targets", True),
@@ -464,6 +499,8 @@ class Workbench(QtWidgets.QMainWindow):
             widget.toggled.connect(lambda checked, k=key: self.layer_changed(k, checked))
             self.layers[key] = widget
             form.addRow(widget)
+        self.layers["orientation_tilt"].setToolTip("Signed angle from +Z of the displayed field vectors, before target cone/collision adjustments. Sign follows the goal's main horizontal axis (+X for an XZ wall), independent of the camera. Turquoise: negative; white: vertical; violet: positive. Alternative to the heat surface; arrows remain independent.")
+        self.layers["goal_boundary"].setToolTip("Dark-gray outline of topological open edges, separate from triangle wireframe and cold orientation seeds.")
         for key in ("target_history", "target_preview", "target_imported"):
             self.layers[key].setToolTip("Selected start/endpoint frames. X red, Y green, Z blue. Z follows the target; X/Y complete a stable display frame because YAML stores O and Z only.")
         debug_form = self._group(column, "Collision debug · display only")
@@ -518,6 +555,26 @@ class Workbench(QtWidgets.QMainWindow):
         self.goal_opacity.setValue(self.display_defaults.goal_opacity)
         self.goal_opacity.valueChanged.connect(self.opacity_changed)
         form.addRow("Goal opacity", self.goal_opacity)
+        self.orientation_tilt_range = QtWidgets.QDoubleSpinBox()
+        self.orientation_tilt_range.setRange(1., 180.)
+        self.orientation_tilt_range.setSuffix(" degrees")
+        self.orientation_tilt_range.setValue(self.display_defaults.orientation_tilt_range_deg)
+        self.orientation_tilt_range.setToolTip("Symmetric tilt-color scale. Angles beyond the range use the end colors. Display only.")
+        self.orientation_tilt_range.valueChanged.connect(self.orientation_display_changed)
+        form.addRow("Tilt color range (+/-)", self.orientation_tilt_range)
+        self.orientation_vector_spacing = QtWidgets.QDoubleSpinBox()
+        self.orientation_vector_spacing.setRange(.1, 1000.)
+        self.orientation_vector_spacing.setDecimals(1)
+        self.orientation_vector_spacing.setValue(self.display_defaults.orientation_vector_spacing_mm)
+        self.orientation_vector_spacing.setToolTip("Minimum 3D distance between displayed field arrows. Fixed sampling order; no field or target recalculation. Larger values show fewer arrows.")
+        self.orientation_vector_spacing.valueChanged.connect(self.orientation_display_changed)
+        form.addRow("Vector display spacing (mm)", self.orientation_vector_spacing)
+        self.orientation_vector_length = QtWidgets.QDoubleSpinBox()
+        self.orientation_vector_length.setRange(1., 100.)
+        self.orientation_vector_length.setDecimals(1)
+        self.orientation_vector_length.setValue(self.display_defaults.orientation_vector_length_mm)
+        self.orientation_vector_length.valueChanged.connect(self.orientation_display_changed)
+        form.addRow("Vector length (mm)", self.orientation_vector_length)
         self.domain_opacity = QtWidgets.QDoubleSpinBox()
         self.domain_opacity.setRange(0, 1)
         self.domain_opacity.setSingleStep(0.05)
@@ -557,7 +614,7 @@ class Workbench(QtWidgets.QMainWindow):
             self.edge_opacity[key] = opacity
             form.addRow(label, opacity)
         self.bead_material = QtWidgets.QComboBox()
-        self.material_colors = {"Warm white": "#f1f0e9", "Slate": "#a6b6c6", "Blue": "#73a8ce", "Graphite": "#677583"}
+        self.material_colors = {"Arctic white": "#ffffff", "Warm white": "#f1f0e9", "Slate": "#a6b6c6", "Blue": "#73a8ce", "Graphite": "#677583"}
         self.bead_material.addItems(self.material_colors)
         self.bead_material.setCurrentText(self.display_defaults.bead_material)
         self.bead_material.currentTextChanged.connect(self.material_changed)
@@ -567,6 +624,24 @@ class Workbench(QtWidgets.QMainWindow):
         self.contact_shading.setToolTip("Soft contact shading and crevice darkening. Display only; disable for lighter GPU rendering.")
         self.contact_shading.toggled.connect(self.shading_changed)
         form.addRow(self.contact_shading)
+        self.ssao_strength = QtWidgets.QDoubleSpinBox()
+        self.ssao_strength.setRange(0, 1)
+        self.ssao_strength.setSingleStep(.05)
+        self.ssao_strength.setValue(self.display_defaults.ssao_strength)
+        self.ssao_strength.setToolTip("Crevice/contact darkening strength. Does not change the bead material or geometry.")
+        self.ssao_strength.valueChanged.connect(self.contact_settings_changed)
+        form.addRow("Contact strength", self.ssao_strength)
+        self.ssao_radius = QtWidgets.QDoubleSpinBox()
+        self.ssao_radius.setRange(.1, 100)
+        self.ssao_radius.setSingleStep(1.)
+        self.ssao_radius.setValue(self.display_defaults.ssao_radius_mm)
+        self.ssao_radius.setToolTip("Neighborhood radius in millimeters for contact shading.")
+        self.ssao_radius.valueChanged.connect(self.contact_settings_changed)
+        form.addRow("Contact radius (mm)", self.ssao_radius)
+        self.arctic_button = QtWidgets.QPushButton("Apply Arctic style")
+        self.arctic_button.setToolTip("Matte white beads, upper studio lights, a white environment and soft contact shading. Hides bead edges; keeps analysis layers and camera.")
+        self.arctic_button.clicked.connect(self.apply_arctic_style)
+        form.addRow(self.arctic_button)
         set_contact_shading(self.plotter, self.display_defaults.contact_shading, self.display_defaults)
         self.camera_controls = QtWidgets.QComboBox()
         self.camera_controls.addItems(["Rhino", "VTK"])
@@ -575,13 +650,15 @@ class Workbench(QtWidgets.QMainWindow):
         self.camera_controls.currentTextChanged.connect(lambda value: configure_navigation(self.plotter, value))
         configure_navigation(self.plotter, self.camera_controls.currentText())
         form.addRow("Camera controls", self.camera_controls)
-        self.paper_button = QtWidgets.QPushButton("Paper view / frame goal")
+        self.paper_button = QtWidgets.QPushButton("Paper view / frame scene")
         self.paper_button.clicked.connect(self.paper_view)
         form.addRow(self.paper_button)
         views = QtWidgets.QHBoxLayout()
         self.front_button = self.button("Front", lambda: self.standard_view((0, -1, 0), (0, 0, 1)), views)
         self.top_button = self.button("Top", lambda: self.standard_view((0, 0, 1), (0, 1, 0)), views)
         form.addRow(views)
+        self.clipping = ClippingPlane(self.plotter, lambda: self.actors, self.camera_controls.currentText)
+        column.addWidget(self.clipping.group)
         self._structural_group = QtWidgets.QGroupBox("New session")
         form = QtWidgets.QFormLayout(self._structural_group)
         column.addWidget(self._structural_group)
@@ -627,6 +704,13 @@ class Workbench(QtWidgets.QMainWindow):
             "FIELD ACTIVE · Original goal mesh; no extra subdivision. Width range and overlap determine source and endpoint separation. Height and source sampling step remain shared."
             if active else "FIXED ACTIVE · Independent source separation along the contour and minimum endpoint separation in 3D. Uses the configured goal mesh with its existing subdivision.")
 
+    def sync_goal_escape_controls(self, *_):
+        active = (self.controls["mode"].currentText() == "contour_heat_lift"
+                  and self.controls["orientation_field_displacement"].isChecked())
+        self.goal_escape_group.setEnabled(active)
+        for name in ("collision_goal_escape_radius_mm", "collision_goal_escape_opposition_deg", "collision_goal_escape_max_offset_mm"):
+            self.controls[name].setEnabled(self.controls["collision_goal_escape_enabled"].isChecked())
+
     def choose_collision_file(self, target, title, types):
         path, _ = QtWidgets.QFileDialog.getOpenFileName(self, title, target.text(), types)
         if path:
@@ -658,11 +742,15 @@ class Workbench(QtWidgets.QMainWindow):
     def display_settings(self):
         return replace(self.display_defaults, run_cycles=self.run_count.value(),
             goal_opacity=self.goal_opacity.value(), goal_lighting=self.goal_lighting.isChecked(),
+            orientation_tilt_range_deg=self.orientation_tilt_range.value(),
+            orientation_vector_spacing_mm=self.orientation_vector_spacing.value(),
+            orientation_vector_length_mm=self.orientation_vector_length.value(),
             domain_opacity=self.domain_opacity.value(), light_intensity=self.light_intensity.value(),
             phantom_opacity=self.phantom_opacity.value(), bead_material=self.bead_material.currentText(),
             collision_debug_opacity=self.collision_debug_opacity.value(),
             goal_edge_opacity=self.edge_opacity["goal_edges"].value(), bead_edge_opacity=self.edge_opacity["bead_edges"].value(),
             contact_shading=self.contact_shading.isChecked(), camera_controls=self.camera_controls.currentText(),
+            ssao_strength=self.ssao_strength.value(), ssao_radius_mm=self.ssao_radius.value(),
             target_axis_length_mm=self.target_axis_length.value(), target_axis_thickness=self.target_axis_thickness.value(),
             target_show_starts=self.target_starts.isChecked(), target_show_endpoints=self.target_endpoints.isChecked(),
             layers={key: widget.isChecked() for key, widget in self.layers.items()})
@@ -709,9 +797,13 @@ class Workbench(QtWidgets.QMainWindow):
             "goal_opacity", "goal_lighting", "domain_opacity", "light_intensity", "phantom_opacity", "collision_debug_opacity",
             "bead_material", "contact_shading", "camera_controls")]
         pairs += [(self.edge_opacity["goal_edges"], display.goal_edge_opacity),
+                  (self.ssao_strength, display.ssao_strength), (self.ssao_radius, display.ssao_radius_mm),
                   (self.edge_opacity["bead_edges"], display.bead_edge_opacity), (self.run_count, display.run_cycles),
                   (self.target_axis_length, display.target_axis_length_mm), (self.target_axis_thickness, display.target_axis_thickness),
                   (self.target_starts, display.target_show_starts), (self.target_endpoints, display.target_show_endpoints)]
+        pairs.append((self.orientation_tilt_range, display.orientation_tilt_range_deg))
+        pairs.append((self.orientation_vector_spacing, display.orientation_vector_spacing_mm))
+        pairs.append((self.orientation_vector_length, display.orientation_vector_length_mm))
         blockers = [QtCore.QSignalBlocker(widget) for widget, _ in pairs]
         try:
             for widget, value in pairs:
@@ -727,11 +819,13 @@ class Workbench(QtWidgets.QMainWindow):
             del blockers
         self.sync_width_controls()
         self.collision_group.setEnabled(self.controls["collision_enabled"].isChecked())
+        self.sync_goal_escape_controls()
         configure_navigation(self.plotter, self.camera_controls.currentText())
         self.controls["collision_neighbors_per_side"].setEnabled(self.controls["collision_retry_neighbors"].isChecked())
         self.orientation_group.setEnabled(self.controls["mode"].currentText() == "contour_tangent_lift")
         self.heat_orientation_group.setEnabled(self.controls["mode"].currentText() == "contour_heat_lift")
         self.loaded_targets = None
+        self.controls["orientation_boundary_seed_value"].setEnabled(self.controls["orientation_boundary_seeds"].isChecked())
         self.loaded_target_label.setText("No target YAML loaded")
 
     def parameters_changed(self, *_):
@@ -757,6 +851,16 @@ class Workbench(QtWidgets.QMainWindow):
         if path:
             self.pause()
             self.submit("load_target_yaml", target_yaml_path=path)
+
+    def choose_sequence_field(self):
+        if self.busy or not self.initialized or self.review_cycle is not None:
+            return
+        self.pause()
+        self.timer.stop()
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Load sequence field",
+            str(Path(self.latest["field_path"]).parent), "Sequence field state (*.npz)")
+        if path:
+            self.submit("use_field", field_path=path, require_editor=False)
 
     def choose_field_editor(self):
         if self.busy or not self.initialized:
@@ -888,6 +992,7 @@ class Workbench(QtWidgets.QMainWindow):
         self.save_state_button.setEnabled(not self.busy and self.initialized)
         self.open_state_button.setEnabled(not self.busy)
         self.field_editor_button.setEnabled(not self.busy and self.initialized)
+        self.load_sequence_button.setEnabled(not self.busy and self.initialized)
         self.captures_button.setEnabled(not self.busy and self.initialized)
         self.timeline_slider.setEnabled(not self.busy and not self.running and bool(self.latest and self.latest["history"]))
         self.live_button.setEnabled(not self.busy and self.review_cycle is not None)
@@ -897,7 +1002,7 @@ class Workbench(QtWidgets.QMainWindow):
                            self.clear_beads_button,
                            self.export_button, self.load_target_button, self.add_scene_mesh_button,
                            self.move_scene_mesh_button, self.save_defaults_button, self.save_state_button,
-                           self.open_state_button, self.field_editor_button, self.captures_button):
+                           self.open_state_button, self.field_editor_button, self.load_sequence_button, self.captures_button):
                 button.setEnabled(False)
 
     def timeline_changed(self, value):
@@ -1074,7 +1179,9 @@ class Workbench(QtWidgets.QMainWindow):
         elif action == "export":
             try:
                 self.plotter.render_window.MakeCurrent()
-                self.plotter.screenshot(str(result["extra"] / "viewport.png"))
+                with self.clipping.capture():
+                    self.plotter.screenshot(str(result["extra"] / "viewport.png"),
+                        transparent_background=self.capture_options.transparent, return_img=False)
             except Exception as exc:
                 self.log.appendPlainText(f"Screenshot: {exc}")
             self.log.appendPlainText(f"Exported: {result['extra']}")
@@ -1097,9 +1204,11 @@ class Workbench(QtWidgets.QMainWindow):
                 if p.orientation_field is not None:
                     info = p.input_metadata["orientation"]
                     current = p.parameters
-                    pending = (info["heat_time"], info["smoothing_iterations"]) != (
-                        current.orientation_heat_t, current.orientation_smoothing)
-                    if info.get("seed_source") != "occupied_vertices":
+                    pending = (info["heat_time"], info["smoothing_iterations"], info.get("boundary_seeds_enabled", False), info.get("boundary_seed_value", -1.)) != (
+                        current.orientation_heat_t, current.orientation_smoothing, current.orientation_boundary_seeds, current.orientation_boundary_seed_value)
+                    if info.get("calculation") != "vector_heat_initial_temperature_v1":
+                        field_status = "Saved field uses an earlier method; press Update for temperature diffusion"
+                    elif info.get("seed_source") not in {"occupied_vertices", "occupied_vertices_and_open_edges"}:
                         field_status = "Previous contour seeds; press Update to use occupied vertices"
                     elif info.get("lookahead_mm", 0) > 0:
                         field_status = "Saved field includes look-ahead; press Update to remove it"
@@ -1107,7 +1216,9 @@ class Workbench(QtWidgets.QMainWindow):
                         field_status = ("Settings pending; next cycle or press Update" if current.orientation_auto_update
                                         else "Calculation settings changed; press Update to apply")
                     else:
-                        field_status = "Auto-update every cycle" if current.orientation_auto_update else "Occupied vertex seeds · held until manual update"
+                        field_status = "Auto-update every cycle" if current.orientation_auto_update else (
+                            "Occupied + open-edge seeds · held until manual update" if info.get("boundary_seeds_enabled", False)
+                            else "Occupied vertex seeds · held until manual update")
                     self.orientation_field_status.setText(f"Field updated at cycle {info['updated_at_cycle']} · {field_status}")
                 self.log.appendPlainText(f"Preview · {len(p.candidates.sampling_points)} sources → {p.targets.count} targets · "
                     f"{p.timings['preview_s']:.2f} s · contour {'cached' if p.geometry_cached else 'recomputed'}")
@@ -1123,6 +1234,10 @@ class Workbench(QtWidgets.QMainWindow):
                     if p.parameters.collision_retry_neighbors:
                         self.log.appendPlainText(f"Contour neighbor retry · {info.get('neighbor_sources_tried', 0)} sources tried · "
                             f"{info.get('neighbor_recovered', 0)} recovered")
+                    from lib_scalar.goal_escape import escape_message
+                    message = escape_message(info)
+                    if message:
+                        self.log.appendPlainText(message)
                 if not p.targets.count:
                     self.running = False
             else:
@@ -1159,7 +1274,9 @@ class Workbench(QtWidgets.QMainWindow):
         self.set_buttons()
 
     def _static_scene(self, result):
+        self.clipping.before_clear()
         self.plotter.clear()
+        self.plotter.set_background(self.display_defaults.background_color)
         # PyVista clear() removes lights as well as actors. Reinstall them here.
         configure_studio_lighting(self.plotter, self.light_intensity.value(), self.display_defaults)
         set_contact_shading(self.plotter, self.contact_shading.isChecked(), self.display_defaults)
@@ -1174,6 +1291,17 @@ class Workbench(QtWidgets.QMainWindow):
         self.actors["goal"] = self.plotter.add_mesh(goal, scalars="priority", cmap="autumn",
             opacity=self.goal_opacity.value(), lighting=self.goal_lighting.isChecked(),
             show_scalar_bar=False, name="goal", reset_camera=False)
+        boundary_edges = open_edge_indices(result["field_faces"])
+        boundary_ids, boundary_lines = np.unique(boundary_edges, return_inverse=True)
+        self._lines("goal_boundary", "goal_boundary", result["field_vertices"][boundary_ids],
+                    boundary_lines.reshape(-1, 2), "#4d5351")
+        boundary = self.actors.get("goal_boundary")
+        if boundary is not None:
+            boundary.prop.opacity = .85
+            boundary.prop.line_width = 1.8
+            boundary.SetUseBounds(False)
+            boundary.mapper.SetResolveCoincidentTopologyToPolygonOffset()
+            boundary.mapper.SetRelativeCoincidentTopologyLineOffsetParameters(0, -8)
         self._environment_scene(result)
         self.plotter.add_axes()
         self.plotter.hide_axes()
@@ -1181,10 +1309,13 @@ class Workbench(QtWidgets.QMainWindow):
             self.layer_changed(key, self.layers[key].isChecked())
         self.layer_changed("goal_edges", self.layers["goal_edges"].isChecked())
         self.layer_changed("axes", self.layers["axes"].isChecked())
+        self.clipping.after_clear()
 
     def _environment_scene(self, result):
         self.actors["environment"] = self.plotter.add_mesh(polydata(result["scan_vertices"], result["scan_faces"]),
-            color="#d6d5d0", smooth_shading=False, name="environment", reset_camera=False)
+            color=self.display_defaults.environment_color, ambient=self.display_defaults.environment_ambient,
+            diffuse=1. - self.display_defaults.environment_ambient,
+            smooth_shading=False, name="environment", reset_camera=False)
         self.layer_changed("environment", self.layers["environment"].isChecked())
 
     def _surface_scene(self, result):
@@ -1295,7 +1426,9 @@ class Workbench(QtWidgets.QMainWindow):
                 self.actors[key].SetVisibility(self.layers[key].isChecked())
 
     def _heat_orientation_scene(self, preview):
-        for key in ("orientation_field_vectors", "orientation_field_seeds", "orientation_heat"):
+        if TILT_TITLE in self.plotter.scalar_bars:
+            self.plotter.remove_scalar_bar(TILT_TITLE, render=False)
+        for key in ("orientation_field_vectors", "orientation_field_seeds", "orientation_heat", "orientation_tilt", "orientation_tilt_legend"):
             self.plotter.remove_actor(key, render=False)
             self.actors.pop(key, None)
         field = getattr(preview, "orientation_field", None)
@@ -1303,12 +1436,12 @@ class Workbench(QtWidgets.QMainWindow):
             return
         points = preview.pose.field_vertices_world
         self._cloud("orientation_field_seeds", "orientation_field_seeds", points[field.seeds], "#efb52a", 7)
-        indices = np.flatnonzero(field.active)
-        indices = indices[::max(1, int(np.ceil(len(indices) / 400)))]
+        indices = spaced_vector_indices(points, field.vectors, field.active,
+                                        self.orientation_vector_spacing.value() * .001)
         if len(indices):
             offset = -np.asarray(self.plotter.renderer.camera.GetDirectionOfProjection()) * .0015
             self.actors["orientation_field_vectors"] = self.plotter.add_arrows(points[indices] + offset,
-                field.vectors[indices], mag=.016, color="#e86c35", lighting=False, pickable=False,
+                field.vectors[indices], mag=self.orientation_vector_length.value() * .001, color="#e86c35", lighting=False, pickable=False,
                 reset_camera=False, name="orientation_field_vectors")
             self.actors["orientation_field_vectors"].SetVisibility(self.layers["orientation_field_vectors"].isChecked())
         faces = self.latest["field_faces"]
@@ -1316,12 +1449,47 @@ class Workbench(QtWidgets.QMainWindow):
         if np.any(visible):
             mesh = polydata(points, faces[visible])
             mesh["orientation_heat"] = field.heat
+            finite_heat = field.heat[np.isfinite(field.heat)]
+            info = preview.input_metadata.get("orientation", {})
+            boundary_value = info.get("boundary_seed_value", -1.) if info.get("boundary_seeds_enabled", False) else 0.
+            heat_range = (min(0., boundary_value, float(finite_heat.min())), max(1., boundary_value, float(finite_heat.max())))
             self.actors["orientation_heat"] = self.plotter.add_mesh(mesh, scalars="orientation_heat",
-                cmap="viridis", clim=(0, 1), opacity=.8, lighting=False, show_scalar_bar=False,
+                cmap="viridis", clim=heat_range, opacity=.8, lighting=False, show_scalar_bar=False,
                 pickable=False, reset_camera=False, name="orientation_heat")
             self.actors["orientation_heat"].SetVisibility(self.layers["orientation_heat"].isChecked())
+        angles = signed_vertical_tilt(points, field.vectors)
+        visible = np.all(np.isfinite(angles[faces]), axis=1) & np.any(field.active[faces], axis=1)
+        if np.any(visible):
+            mesh = polydata(points, faces[visible])
+            mesh["orientation_tilt_deg"] = angles
+            limit = self.orientation_tilt_range.value()
+            self.actors["orientation_tilt"] = self.plotter.add_mesh(mesh, scalars="orientation_tilt_deg",
+                cmap=TILT_CMAP, clim=(-limit, limit), opacity=1., lighting=False, show_scalar_bar=False,
+                pickable=False, reset_camera=False, name="orientation_tilt")
+            # Keep the sequence surface from tinting this coplanar color layer.
+            self.actors["orientation_tilt"].mapper.SetResolveCoincidentTopologyToPolygonOffset()
+            self.actors["orientation_tilt"].mapper.SetRelativeCoincidentTopologyPolygonOffsetParameters(-2., -2.)
+            legend = self.plotter.add_scalar_bar(TILT_TITLE, mapper=self.actors["orientation_tilt"].mapper,
+                vertical=False, position_x=.30, position_y=.04, width=.40, height=.08,
+                n_labels=3, fmt="%+.0f", title_font_size=13, label_font_size=12, color="#333333")
+            self.actors["orientation_tilt_legend"] = legend
+            shown = self.layers["orientation_tilt"].isChecked()
+            self.actors["orientation_tilt"].SetVisibility(shown)
+            legend.SetVisibility(shown)
+
+    def orientation_display_changed(self, *_):
+        if self.preview is not None:
+            self._heat_orientation_scene(self.preview)
+            self.plotter.render()
 
     def layer_changed(self, key, checked):
+        if checked and key in {"orientation_heat", "orientation_tilt"}:
+            other = "orientation_heat" if key == "orientation_tilt" else "orientation_tilt"
+            self.layers[other].setChecked(False)
+        if key == "orientation_tilt":
+            legend = self.actors.get("orientation_tilt_legend")
+            if legend is not None:
+                legend.SetVisibility(checked)
         if key == "collision_debug":
             self._draw_collision_debug()
         if key in {"target_history", "target_preview", "target_imported"}:
@@ -1375,7 +1543,8 @@ class Workbench(QtWidgets.QMainWindow):
         if data and index >= 0:
             for attempt in data["candidates"][index]["attempts"]:
                 neighbor = f"Neighbor {attempt['neighbor_step']:+d} · " if "neighbor_step" in attempt else "Original · "
-                self.collision_attempt.addItem(f"{neighbor}{attempt['angle_deg']:+g}° · {attempt['reason']}")
+                search = "Goal escape · " if attempt.get("search") == "goal_escape" else ""
+                self.collision_attempt.addItem(f"{neighbor}{search}{attempt['angle_deg']:+g}° · {attempt['reason']}")
         del blocker
         self._draw_collision_debug()
 
@@ -1394,6 +1563,9 @@ class Workbench(QtWidgets.QMainWindow):
         spacing = preview.rules.get("endpoint_spacing_removed", 0)
         distance = attempt.get("distance_mm")
         detail = f" · clearance {distance:.3f} mm" if distance is not None else ""
+        if attempt.get("search") == "goal_escape":
+            detail += (f" · off goal {attempt['off_goal_mm']:.2f} mm"
+                       f" · opposing fronts {attempt['opposition_deg']:.1f}° / {attempt['front_distance_mm']:.2f} mm")
         self.collision_debug_status.setText(f"{record['reason']}. Attempt: {attempt['reason']}{detail}. "
             f"Required separation: {preview.parameters.collision_clearance_mm:g} mm. "
             f"{spacing} candidates removed by endpoint spacing before this checker. "
@@ -1500,6 +1672,47 @@ class Workbench(QtWidgets.QMainWindow):
         set_contact_shading(self.plotter, enabled, self.display_defaults)
         self.plotter.render()
 
+    def contact_settings_changed(self, _value):
+        self.display_defaults = replace(self.display_defaults,
+            ssao_strength=self.ssao_strength.value(), ssao_radius_mm=self.ssao_radius.value())
+        self.shading_changed(self.contact_shading.isChecked())
+
+    def apply_arctic_style(self):
+        self.display_defaults = arctic_display(self.display_settings())
+        settings = self.display_defaults
+        pairs = ((self.light_intensity, settings.light_intensity),
+                 (self.bead_material, settings.bead_material),
+                 (self.contact_shading, settings.contact_shading),
+                 (self.ssao_strength, settings.ssao_strength),
+                 (self.ssao_radius, settings.ssao_radius_mm),
+                 (self.layers["bead_edges"], False))
+        blockers = [QtCore.QSignalBlocker(widget) for widget, _ in pairs]
+        for widget, value in pairs:
+            if isinstance(widget, QtWidgets.QCheckBox):
+                widget.setChecked(value)
+            elif isinstance(widget, QtWidgets.QComboBox):
+                widget.setCurrentText(value)
+            else:
+                widget.setValue(value)
+        del blockers
+        self.plotter.set_background(settings.background_color)
+        configure_studio_lighting(self.plotter, settings=settings)
+        set_contact_shading(self.plotter, settings.contact_shading, settings)
+        for key in ("deposits", "phantom"):
+            actor = self.actors.get(key)
+            if actor is not None:
+                for name, value in surface_material(settings).items():
+                    setattr(actor.prop, name, value)
+        self.material_changed(settings.bead_material)
+        environment = self.actors.get("environment")
+        if environment is not None:
+            environment.prop.color = settings.environment_color
+            environment.prop.ambient = settings.environment_ambient
+            environment.prop.diffuse = 1. - settings.environment_ambient
+        self.layer_changed("bead_edges", False)
+        self.log.appendPlainText("Arctic style applied. Use Save defaults to retain it at startup.")
+        self.plotter.render()
+
     def light_intensity_changed(self, value):
         configure_studio_lighting(self.plotter, value, self.display_defaults)
         self.plotter.render()
@@ -1519,37 +1732,60 @@ class Workbench(QtWidgets.QMainWindow):
     def save_captures(self):
         if self.busy or not self.initialized:
             return
+        dialog = CaptureDialog(self.capture_options, self.plotter.window_size, self)
+        if dialog.exec() != QtWidgets.QDialog.Accepted:
+            return
+        self.capture_options = dialog.options()
+        try:
+            save_capture_options(self.capture_preferences_path, self.capture_options)
+        except OSError as exc:
+            self.log.appendPlainText(f"Could not save capture preferences: {exc}")
+        return self._save_capture_views(self.capture_options)
+
+    def _save_capture_views(self, options):
+        options.validate()
         camera = capture_camera(self.plotter)
         destination = None
+        self.clipping.begin_capture()
         try:
             root = Path(self.latest["output"]) / "captures"
             root.mkdir(exist_ok=True)
             prefix = f"cycle_{self.latest['cycle']:04d}_{datetime.now():%Y%m%d-%H%M%S}_"
             destination = Path(tempfile.mkdtemp(prefix=prefix, dir=root))
-            views = (("paper", self.paper_view),
+            # Capture the user's camera before applying any standard view.
+            views = (("current", lambda: None),
                      ("front", lambda: self.standard_view((0, -1, 0), (0, 0, 1))),
-                     ("top", lambda: self.standard_view((0, 0, 1), (0, 1, 0))))
+                     ("top", lambda: self.standard_view((0, 0, 1), (0, 1, 0))),
+                     ("paper", self.paper_view))
+            names = []
             for name, apply_view in views:
+                if not getattr(options, name):
+                    continue
                 apply_view()
                 self.plotter.render_window.MakeCurrent()
-                self.plotter.screenshot(str(destination / f"{name}.png"), return_img=False)
-            self.log.appendPlainText(f"Saved Paper, Front and Top captures: {destination}")
+                self.plotter.screenshot(str(destination / f"{name}.png"),
+                    transparent_background=options.transparent, scale=options.scale, return_img=False)
+                names.append(name)
+            self.log.appendPlainText(f"Saved captures ({', '.join(names)}, {options.scale}x): {destination}")
             return destination
         except Exception as exc:
             self.log.appendPlainText(f"Capture failed: {exc}" + (f" · folder: {destination}" if destination else ""))
         finally:
             restore_camera(self.plotter, camera)
+            self.clipping.end_capture()
             self.plotter.render()
 
     def paper_view(self):
-        self.standard_view((1, -1, 0.8), (0, 0, 1))
+        self.standard_view((1, -1, 0.8), (0, 0, 1), frame_paper=True)
 
-    def standard_view(self, direction, up):
+    def standard_view(self, direction, up, *, frame_paper=False):
         self.plotter.enable_parallel_projection()
         self.plotter.view_vector(direction, viewup=up, render=False)
         if "goal" in self.actors:
             bounds = np.asarray(self.actors["goal"].GetBounds()).reshape(3, 2)
             self.plotter.reset_camera(bounds=(bounds + (-0.04, 0.04)).ravel(), render=False)
+        if frame_paper:
+            frame_paper_geometry(self.plotter, self.actors)
         self.plotter.renderer.camera.is_set = True
         self.plotter.render()
 
@@ -1561,5 +1797,6 @@ class Workbench(QtWidgets.QMainWindow):
             return
         self.thread.quit()
         self.thread.wait(3000)
+        self.clipping.close()
         self.plotter.close()
         event.accept()

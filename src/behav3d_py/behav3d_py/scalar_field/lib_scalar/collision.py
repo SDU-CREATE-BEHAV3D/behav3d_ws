@@ -154,7 +154,7 @@ class CollisionBatch:
     bead_widths: object = None
 
 
-def filter_targets(targets, sources, checker, goal, parameters):
+def filter_targets(targets, sources, checker, goal, parameters, escape=None):
     """Check final geometry; try 0,+step,-step,... and discard blocked sources."""
     kept, accepted, records = [], [], []
     total_checks = checker.pose_checks
@@ -165,13 +165,14 @@ def filter_targets(targets, sources, checker, goal, parameters):
     for index in range(targets.count):
         nominal = subset(targets, [index])
         attempts = []
-        def check(pose, angle):
+        def check(pose, angle, extra=None):
             collision = checker.endpoint_collides(pose, parameters)
             attempts.append(dict(angle_deg=float(angle), checked=True, collides=bool(collision),
                 endpoint=pose.end_points[0].tolist(), axis=pose.end_z_dirs[0].tolist(),
-                **getattr(checker, "last_detail", dict(reason="Collision" if collision else "Clear", distance_mm=None))))
+                **getattr(checker, "last_detail", dict(reason="Collision" if collision else "Clear", distance_mm=None)),
+                **(extra or {})))
             return collision
-        chosen, used_angle = nominal, 0.
+        chosen, used_angle, escaped = nominal, 0., False
         if check(nominal, 0):
             chosen = None
             for magnitude in angles:
@@ -185,8 +186,19 @@ def filter_targets(targets, sources, checker, goal, parameters):
                         break
                 if chosen is not None:
                     break
+            if (chosen is None and escape is not None and parameters.collision_goal_escape_enabled
+                    and parameters.mode == "contour_heat_lift" and parameters.orientation_field_displacement):
+                for trial, detail in escape.trials(nominal, sources[index], parameters):
+                    angle = detail["angle_deg"]
+                    if trial is None:
+                        attempts.append(detail)
+                    elif not check(trial, angle, {k: v for k, v in detail.items()
+                                                 if k not in {"angle_deg", "endpoint", "axis"}}):
+                        chosen, used_angle, escaped = trial, float(angle), True
+                        break
         records.append(dict(candidate_index=index, accepted=chosen is not None,
-                            reason="Accepted" if chosen is not None else "No valid collision-free orientation",
+                            reason="Recovered outside goal" if escaped else "Accepted" if chosen is not None else "No valid collision-free orientation",
+                            goal_escape=escaped,
                             attempts=attempts, angle_deg=used_angle if chosen is not None else None))
         if chosen is not None:
             kept.append(index)
@@ -194,7 +206,8 @@ def filter_targets(targets, sources, checker, goal, parameters):
     result = (OrientedLineTargets(*(np.concatenate([getattr(item, name) for item in accepted])
                 for name in ("start_points", "end_points", "start_z_dirs", "end_z_dirs")))
               if accepted else subset(targets, []))
+    from .goal_escape import escape_statistics
     return CollisionBatch(result, np.asarray(kept, int), dict(
         checked=targets.count, rejected=targets.count - len(kept),
         rotated=sum(item["accepted"] and item["angle_deg"] != 0 for item in records),
-        pose_checks=checker.pose_checks - total_checks, candidates=records))
+        pose_checks=checker.pose_checks - total_checks, candidates=records, **escape_statistics(records)))

@@ -123,12 +123,13 @@ class Session:
         return [dict(record, path=Path(record["path"]).relative_to(self.output.resolve()).as_posix())
                 for record in self.scene_meshes]
 
-    def use_field(self, source):
-        """Use a saved editor field while retaining accepted DDS and environment."""
+    def use_field(self, source, *, require_editor=True):
+        """Load a saved field while retaining accepted DDS and environment."""
         source = Path(source).expanduser().resolve()
-        with np.load(source, allow_pickle=False) as data:
-            if "editor_version" not in data or int(data["editor_version"].item()) != 1:
-                raise ValueError("Select a field saved by Calculate field")
+        if require_editor:
+            with np.load(source, allow_pickle=False) as data:
+                if "editor_version" not in data or int(data["editor_version"].item()) != 1:
+                    raise ValueError("Select a field saved by Calculate field")
         inputs = self.output / "inputs"
         inputs.mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(prefix=".field-", dir=inputs) as directory:
@@ -300,6 +301,10 @@ class Session:
             statistics = batch.rules["collision"]
             event(self.output, "collision", "finished", cycle=self.revision,
                   checked=statistics["checked"], rejected=statistics["rejected"], rotated=statistics["rotated"])
+            if statistics.get("goal_escape_tried", 0):
+                event(self.output, "goal_escape", "finished", cycle=self.revision,
+                      tried=statistics["goal_escape_tried"], recovered=statistics["goal_escape_recovered"],
+                      retained=statistics["goal_escape_retained"])
         accounting = batch.rules["batch_accounting"]
         targets = batch.targets
         preview = Preview(uuid.uuid4().hex, self.revision, parameters, pose, contour, batch.candidates, targets, batch.rules,

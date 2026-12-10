@@ -1,4 +1,4 @@
-"""Heat orientation seeded by occupied goal vertices for comparison."""
+"""Orient tool axes along heat flow from an initial vertex temperature field."""
 from dataclasses import dataclass
 
 import numpy as np
@@ -7,7 +7,6 @@ import potpourri3d as pp3d
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 
-from .compute_heat_field import normalize_scalar_field
 from .geometry import compute_vertex_normals, compute_vertex_scalar_gradient, clamp_vectors_to_cone
 from .print_targets import OrientedLineTargets
 from .contour_orientation import unit
@@ -28,7 +27,8 @@ class HeatOrientation:
         self.coefficient = coefficient
         self.normals = compute_vertex_normals(vertices, faces)
         edges = np.vstack((faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]))
-        self.edges = np.unique(np.sort(edges, axis=1), axis=0)
+        self.edges, incidence = np.unique(np.sort(edges, axis=1), axis=0, return_counts=True)
+        self.boundary_vertices = np.unique(self.edges[incidence == 1])
         a, b = self.edges.T
         self.lengths = np.linalg.norm(self.vertices[a] - self.vertices[b], axis=1)
         graph = coo_matrix((np.ones(len(a)), (a, b)), shape=(len(vertices),) * 2)
@@ -38,14 +38,22 @@ class HeatOrientation:
         self.scene = o3d.t.geometry.RaycastingScene()
         self.scene.add_triangles(o3d.t.geometry.TriangleMesh.from_legacy(mesh))
 
-    def solve(self, phi, iterations):
+    def solve(self, phi, iterations, boundary_seeds=False, boundary_seed_value=-1.0):
         n = len(self.vertices)
         phi = np.asarray(phi, dtype=float)
         if phi.shape != (n,):
             raise ValueError("Orientation phi must match the goal vertices")
+        if not np.isfinite(boundary_seed_value):
+            raise ValueError("Open-edge seed value must be finite")
         heat = np.full(n, np.nan)
         raw = np.zeros_like(self.vertices)
-        seeds = np.flatnonzero(np.isfinite(phi) & (phi <= 0))
+        seed_mask = np.isfinite(phi) & (phi <= 0)
+        initial = np.zeros(n)
+        initial[seed_mask] = 1.
+        extra = self.boundary_vertices[np.isfinite(phi[self.boundary_vertices]) & (phi[self.boundary_vertices] > 0)] if boundary_seeds else np.empty(0, int)
+        initial[extra] = boundary_seed_value
+        seed_mask[extra] = True
+        seeds = np.flatnonzero(seed_mask)
         if not len(seeds):
             return OrientationField(heat, raw, raw.copy(), seeds, np.zeros(n, bool))
         for component in np.unique(self.labels[seeds]):
@@ -54,22 +62,25 @@ class HeatOrientation:
                 mapping = np.full(n, -1, int)
                 mapping[indices] = np.arange(len(indices))
                 faces = mapping[self.faces[self.labels[self.faces[:, 0]] == component]]
-                solver = pp3d.MeshHeatMethodDistanceSolver(self.vertices[indices], faces,
-                    t_coef=self.coefficient, use_robust=True)
+                solver = pp3d.MeshVectorHeatSolver(self.vertices[indices], faces,
+                    t_coef=self.coefficient, use_intrinsic_delaunay=True)
                 self.solvers[component] = indices, mapping, faces, solver
             indices, mapping, faces, solver = self.solvers[component]
-            chosen = seeds[self.labels[seeds] == component]
-            if len(chosen) == len(indices):
-                heat[indices] = 0.
+            temperatures = initial[indices]
+            if np.all(temperatures == temperatures[0]):
+                heat[indices] = temperatures[0]
                 continue
-            distance = solver.compute_distance_multisource(mapping[chosen].tolist())
-            if not np.isfinite(distance).all():
-                raise ValueError("Orientation heat solve produced non-finite distances")
-            scalar, low, high = normalize_scalar_field(distance)
-            if high - low <= 1e-12:
-                continue
+            # Include every vertex, including zero-valued ones. Scalar extension
+            # diffuses the signed data and an all-ones indicator, then divides
+            # the results. This is the Vector Heat Method's normalized diffusion;
+            # it is neither a distance solve nor fixed-temperature boundaries.
+            scalar = solver.extend_scalar(list(range(len(indices))), temperatures.tolist())
+            if not np.isfinite(scalar).all():
+                raise ValueError("Orientation heat diffusion produced non-finite temperatures")
             heat[indices] = scalar
-            raw[indices] = compute_vertex_scalar_gradient(self.vertices[indices], faces, scalar)
+            # Follow heat flow, from hotter occupied vertices toward colder
+            # available vertices, consistent with the previous outward axes.
+            raw[indices] = -compute_vertex_scalar_gradient(self.vertices[indices], faces, scalar)
         raw = unit(raw, np.zeros_like(raw))
         active = np.isfinite(heat) & np.isfinite(phi) & (phi >= 0)
         vectors = raw.copy()
