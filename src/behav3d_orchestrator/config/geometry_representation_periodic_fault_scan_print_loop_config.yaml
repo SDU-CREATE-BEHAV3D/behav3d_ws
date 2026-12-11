@@ -161,7 +161,7 @@ geometry_representation_periodic_fault_scan_print_loop:
     candidate_orientation_auto_update: false
     # In contour_heat_lift, refresh once per new scan while orientation_update_active is true.
     # False or missing same-scan state keeps the held field. Overrides unconditional auto-update.
-    candidate_orientation_automatic_trigger: true
+    candidate_orientation_automatic_trigger: false
     # Increment this integer to refresh the held field before the next cycle.
     # First use and goal changes always calculate a field automatically.
     candidate_orientation_update_id: 0

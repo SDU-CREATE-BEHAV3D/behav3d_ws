@@ -4,10 +4,10 @@
 
 - Bead height: 20 mm
 - Bead Width: 40 mm (+- 2)
-- Bead spacing: 35 mm
-- Net dot steps: 19002
-- Nominal volume per bead: 23.32 mL
-- Scan every: 7 Beads
+- Bead spacing: 36 mm (35mm in pilots)
+- Net dot steps: 18002 (19002 in pilots)
+- Nominal volume per bead: 22.09 mL
+- Scan every: 10 Beads
 ## E01
 
 - [x] **Offline Lattice**

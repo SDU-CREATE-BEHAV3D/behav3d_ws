@@ -119,7 +119,7 @@ geometry_representation_fault_scan_print_loop:
     candidate_request_timeout_s: 120.0
     # Supported: z_lift, gradient_lift, gradient_walk, contour_heat_lift (orient field).
     # This file is reloaded before candidate generation on each cycle.
-    candidate_mode: gradient_lift
+    candidate_mode: contour_heat_lift
     candidate_beads_per_step: 10  # Matches the current offline points_per_cycle.
 
     # Width mode selection:
@@ -227,7 +227,7 @@ geometry_representation_fault_scan_print_loop:
     oriented_targets_enable: true
     oriented_tangent_sign: 1.0
     oriented_clamp_to_cone: true
-    oriented_cone_max_tilt_deg: 40.0  # Maximum tilt from +Z (cone semi-angle).
+    oriented_cone_max_tilt_deg: 15.0  # Maximum tilt from +Z (cone semi-angle).
     oriented_base_to_world_yaw_deg: 180.0
 
     # Segment print mode. Active when print_mode=segments,
