@@ -5,7 +5,7 @@ geometry_representation_scan_print_loop:
     home_after: false
     timeout_s: 0.0
     debug_mode: false
-    prompt_before_print: true
+    prompt_before_print: false
     prompt_before_scan: false
     enable_scan: true
     # Read-only phi-contour/target offset estimation between consecutive cycles.
@@ -135,14 +135,14 @@ geometry_representation_scan_print_loop:
     candidate_width_mode: fixed
 
     # Common to both width modes.
-    candidate_bead_height_mm: 22.0
+    candidate_bead_height_mm: 20.0
     candidate_source_spacing_mm: 3.0  # Arc-length resampling, including endpoints.
     # Repair >60-degree start/end axis discontinuities within a lifted segment.
     # This does not smooth neighboring beads; orient-field lift normally shares one axis.
     candidate_normal_continuity: true
 
     # Fixed width mode only. Field width mode uses widths/overlap for separation.
-    candidate_source_separation_mm: 35.0  # Selected-source distance along contour.
+    candidate_source_separation_mm: 36.0  # Selected-source distance along contour.
     candidate_endpoint_separation_mm: 20.0  # Final 3D endpoint distance.
     candidate_bead_width_mm: 40.0  # Nominal width; does not determine fixed spacing.
 
@@ -161,10 +161,10 @@ geometry_representation_scan_print_loop:
     candidate_orientation_auto_update: false
     # In contour_heat_lift, refresh once per new scan while orientation_update_active is true.
     # False or missing same-scan state keeps the held field. Overrides unconditional auto-update.
-    candidate_orientation_automatic_trigger: true
+    candidate_orientation_automatic_trigger: false
     # Increment this integer to refresh the held field before the next cycle.
     # First use and goal changes always calculate a field automatically.
-    candidate_orientation_update_id: 3
+    candidate_orientation_update_id: 0
 
     # Existing gradient-walk settings, used only in gradient_walk mode.
     candidate_walk_distance_mm: 12.0
@@ -207,11 +207,11 @@ geometry_representation_scan_print_loop:
     # Net material steps for a fixed-width bead. Do not add retract here:
     # PrintSession sends dot_steps + post_dot_retract_steps, then retracts.
     # A target volume_mm3 overrides the fixed-step fallback for its print mode.
-    dot_steps: 17002  # Net material, approximately 23.32 mL per bead.
+    dot_steps: 18002  # Net material, approximately 23.32 mL per bead.
     # Theoretical unit calibration: 64000 steps / (pi * 50^2 mm2 * 10 mm).
     # Do not tune extrusion with this value; use candidate_volume_factor.
     extrusion_steps_per_mm3: 0.8148733086
-    dot_speed: 2500
+    dot_speed: 2600
     dot_approach_z_offset_m: 0.15
     dot_z_offset_m: 0.05
     dot_pre_vel_scale: 0.30
@@ -227,7 +227,7 @@ geometry_representation_scan_print_loop:
     oriented_targets_enable: true
     oriented_tangent_sign: 1.0
     oriented_clamp_to_cone: true
-    oriented_cone_max_tilt_deg: 30.0  # Maximum tilt from +Z (cone semi-angle).
+    oriented_cone_max_tilt_deg: 15.0  # Maximum tilt from +Z (cone semi-angle).
     oriented_base_to_world_yaw_deg: 180.0
 
     # Segment print mode. Active when print_mode=segments,
