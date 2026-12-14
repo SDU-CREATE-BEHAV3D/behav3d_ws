@@ -16,6 +16,7 @@ from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from std_msgs.msg import String
 from .orientation_trigger import OrientationUpdateTrigger, STATE_TOPIC
+from .request_cleanup import collect_after_request
 
 try:
     from behav3d_interfaces.srv import GeneratePrintCandidates, InitFieldFromScan
@@ -279,6 +280,7 @@ class FieldsNode(Node):
         except (ValueError, OSError) as exc:
             self.get_logger().warn(f"Ignored invalid insertion orientation state: {exc}")
 
+    @collect_after_request
     def _handle_init_field_from_scan(
         self,
         req: InitFieldFromScan.Request,
@@ -441,6 +443,7 @@ class FieldsNode(Node):
             res.message = str(exc)
             return res
 
+    @collect_after_request
     def _handle_generate_print_candidates(
         self,
         req: GeneratePrintCandidates.Request,
@@ -478,46 +481,46 @@ class FieldsNode(Node):
                 field_state_path = default_state
 
             scan_mesh = _load_scan_mesh(scan_paths)
-            state = np.load(str(field_state_path), allow_pickle=False)
-            if "field_faces" not in state:
-                raise KeyError(f"Missing 'field_faces' in field state: {field_state_path}")
-            if "heat_norm" not in state:
-                raise KeyError(f"Missing 'heat_norm' in field state: {field_state_path}")
-            if "offset_xyz" not in state:
-                raise KeyError(f"Missing 'offset_xyz' in field state: {field_state_path}")
+            with np.load(str(field_state_path), allow_pickle=False) as state:
+                if "field_faces" not in state:
+                    raise KeyError(f"Missing 'field_faces' in field state: {field_state_path}")
+                if "heat_norm" not in state:
+                    raise KeyError(f"Missing 'heat_norm' in field state: {field_state_path}")
+                if "offset_xyz" not in state:
+                    raise KeyError(f"Missing 'offset_xyz' in field state: {field_state_path}")
 
-            if "field_vertices_scaled" in state:
-                field_vertices_scaled = np.asarray(state["field_vertices_scaled"], dtype=np.float64)
-            elif "field_vertices" in state:
-                field_vertices = np.asarray(state["field_vertices"], dtype=np.float64)
-                scale_arr = np.asarray(state["field_scale"], dtype=np.float64).reshape(-1) if "field_scale" in state else np.array([1.0], dtype=np.float64)
-                field_vertices_scaled = field_vertices * float(scale_arr[0])
-            else:
-                raise KeyError(
-                    f"Missing 'field_vertices_scaled' (or fallback 'field_vertices') in field state: {field_state_path}"
-                )
+                if "field_vertices_scaled" in state:
+                    field_vertices_scaled = np.asarray(state["field_vertices_scaled"], dtype=np.float64)
+                elif "field_vertices" in state:
+                    field_vertices = np.asarray(state["field_vertices"], dtype=np.float64)
+                    scale_arr = np.asarray(state["field_scale"], dtype=np.float64).reshape(-1) if "field_scale" in state else np.array([1.0], dtype=np.float64)
+                    field_vertices_scaled = field_vertices * float(scale_arr[0])
+                else:
+                    raise KeyError(
+                        f"Missing 'field_vertices_scaled' (or fallback 'field_vertices') in field state: {field_state_path}"
+                    )
 
-            field_faces = np.asarray(state["field_faces"], dtype=np.int32)
-            heat_norm = np.asarray(state["heat_norm"], dtype=np.float64).reshape(-1)
-            if field_vertices_scaled.ndim != 2 or field_vertices_scaled.shape[1] != 3:
-                raise ValueError(f"field_vertices_scaled has invalid shape: {field_vertices_scaled.shape}")
-            if field_faces.ndim != 2 or field_faces.shape[1] != 3:
-                raise ValueError(f"field_faces has invalid shape: {field_faces.shape}")
-            if heat_norm.shape[0] != field_vertices_scaled.shape[0]:
-                raise ValueError("heat_norm length does not match field vertices.")
+                field_faces = np.asarray(state["field_faces"], dtype=np.int32)
+                heat_norm = np.asarray(state["heat_norm"], dtype=np.float64).reshape(-1)
+                if field_vertices_scaled.ndim != 2 or field_vertices_scaled.shape[1] != 3:
+                    raise ValueError(f"field_vertices_scaled has invalid shape: {field_vertices_scaled.shape}")
+                if field_faces.ndim != 2 or field_faces.shape[1] != 3:
+                    raise ValueError(f"field_faces has invalid shape: {field_faces.shape}")
+                if heat_norm.shape[0] != field_vertices_scaled.shape[0]:
+                    raise ValueError("heat_norm length does not match field vertices.")
 
-            offset_arr = np.asarray(state["offset_xyz"], dtype=np.float64).reshape(-1)
-            if offset_arr.size < 3:
-                raise ValueError(f"offset_xyz has invalid shape: {offset_arr.shape}")
-            offset_xyz = (float(offset_arr[0]), float(offset_arr[1]), float(offset_arr[2]))
+                offset_arr = np.asarray(state["offset_xyz"], dtype=np.float64).reshape(-1)
+                if offset_arr.size < 3:
+                    raise ValueError(f"offset_xyz has invalid shape: {offset_arr.shape}")
+                offset_xyz = (float(offset_arr[0]), float(offset_arr[1]), float(offset_arr[2]))
 
-            if "clearance" in state:
-                clearance_arr = np.asarray(state["clearance"], dtype=np.float64).reshape(-1)
-                clearance_used = float(clearance_arr[0]) if clearance_arr.size > 0 else float(
-                    self.get_parameter("clearance").value
-                )
-            else:
-                clearance_used = float(self.get_parameter("clearance").value)
+                if "clearance" in state:
+                    clearance_arr = np.asarray(state["clearance"], dtype=np.float64).reshape(-1)
+                    clearance_used = float(clearance_arr[0]) if clearance_arr.size > 0 else float(
+                        self.get_parameter("clearance").value
+                    )
+                else:
+                    clearance_used = float(self.get_parameter("clearance").value)
             iso_level = float(self.get_parameter("iso_level").value)
 
             scene, z_top = make_scan_scene(scan_mesh)

@@ -18,6 +18,7 @@ except ImportError:
 
 from behav3d_commands.command import Command, OnCommandDone
 from behav3d_commands.queue import QueueItem, SessionQueue
+from behav3d_commands.timers import call_later
 
 
 class UtilCommands:
@@ -134,16 +135,13 @@ class UtilCommands:
         secs = float(payload.get("secs", 0.0))
         self._node.get_logger().info(f"WAIT: delaying for {secs:.2f} s")
 
-        t = None
-
         def _one_shot():
-            nonlocal t
-            if t is not None:
-                t.cancel()
-                t = None
             cmd.finish_flag(ok=True, phase="exec", metrics={"secs": secs})
 
-        t = self._node.create_timer(secs, _one_shot)
+        if secs == 0.0:
+            _one_shot()
+        else:
+            call_later(self._node, secs, _one_shot)
 
     def _handle_wait_until(self, payload: Dict[str, Any], cmd: Command) -> None:
         predicate = payload.get("predicate")
@@ -163,25 +161,26 @@ class UtilCommands:
             try:
                 if predicate():
                     if t is not None:
-                        t.cancel()
+                        self._node.destroy_timer(t)
                         t = None
                     elapsed = time.monotonic() - start
                     cmd.finish_flag(ok=True, phase="exec", metrics={"elapsed_s": elapsed})
                     return
             except Exception as exc:
                 if t is not None:
-                    t.cancel()
+                    self._node.destroy_timer(t)
                     t = None
                 cmd.finish_flag(ok=False, phase="exec", error=f"predicate exception: {exc}")
                 return
 
             if timeout_s is not None and (time.monotonic() - start) >= timeout_s:
                 if t is not None:
-                    t.cancel()
+                    self._node.destroy_timer(t)
                     t = None
                 cmd.finish_flag(ok=False, phase="exec", error="wait_until timeout")
 
-        t = self._node.create_timer(period_s, _tick)
+        t = self._node.create_timer(period_s, _tick, autostart=False)
+        t.reset()
 
     def _handle_wait_input(self, payload: Dict[str, Any], cmd: Command) -> None:
         key = payload.get("key", None)

@@ -12,6 +12,7 @@ from behav3d_interfaces.srv import UpdatePrintConfig
 
 from behav3d_commands.command import Command, OnCommandDone
 from behav3d_commands.queue import QueueItem, SessionQueue
+from behav3d_commands.timers import call_later
 
 
 class ExtruderCommands:
@@ -288,17 +289,11 @@ class ExtruderCommands:
             self._handle_print_time(payload, cmd)
             return
 
-        t = None
-
         def _start():
-            nonlocal t
-            if t is not None:
-                t.cancel()
-                t = None
             self._handle_print_time(payload, cmd)
 
         self._node.get_logger().info(f"PRINT: delaying {offset_s:.2f} s before start")
-        t = self._node.create_timer(offset_s, _start)
+        call_later(self._node, offset_s, _start)
 
     def _handle_print_steps_delayed(self, payload: Dict[str, Any], cmd: Command) -> None:
         offset_s = float(payload.get("offset_s", 0.0))
@@ -306,17 +301,11 @@ class ExtruderCommands:
             self._handle_print_steps(payload, cmd)
             return
 
-        t = None
-
         def _start():
-            nonlocal t
-            if t is not None:
-                t.cancel()
-                t = None
             self._handle_print_steps(payload, cmd)
 
         self._node.get_logger().info(f"PRINT_STEPS: delaying {offset_s:.2f} s before start")
-        t = self._node.create_timer(offset_s, _start)
+        call_later(self._node, offset_s, _start)
 
     def _handle_set_extruder(self, payload: Dict[str, Any], cmd: Command) -> None:
         on = bool(payload.get("on", False))

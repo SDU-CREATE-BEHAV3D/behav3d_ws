@@ -50,6 +50,7 @@ class GeometryFaultLoopTests(unittest.TestCase):
                    # independent of the operator's normal/fault campaign configs.
                    candidate_mode="gradient_lift", candidate_beads_per_step=2, candidate_bead_separation_mm=35,
                    candidate_bead_height_mm=20, oriented_base_to_world_yaw_deg=0,
+                   oriented_cone_max_tilt_deg=15.0,
                    segment_steps_per_second=60, post_segment_retract_steps=20,
                    post_dot_retract_steps=20, dot_dwell_s=0)
         if periodic:

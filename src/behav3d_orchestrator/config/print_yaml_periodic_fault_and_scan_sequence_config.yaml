@@ -13,7 +13,7 @@ print_yaml_periodic_fault_and_scan_sequence:
     frame_id: world
     # Reload before each bead/scan and after their ENTER confirmations.
     # Group size edits apply to the next group; target file/frame need a restart.
-    points_per_cycle: 7  # Targets to print between scans.
+    points_per_cycle: 10  # Ten targets per cycle; every fifth target has no extrusion.
     home_before: true
     home_after: true
     timeout_s: 0.0
@@ -25,11 +25,11 @@ print_yaml_periodic_fault_and_scan_sequence:
     # Dot print parameters. The N/E values are net bead material steps; do not
     # add retract manually. The forward command includes retract automatically,
     # then the configured retract is executed after deposition.
-    # E02 campaign: nominal bead height 20 mm, spacing 35 mm; geometry comes from YAML.
-    # 19002 net steps / 0.8148733086 / 1000 = 23.319 mL before fault reduction.
+    # E02 B offline: target geometry comes from YAML.
+    # 18002 net steps / 0.8148733086 / 1000 = approximately 22.09 mL.
     print_eef_link: extruder_tcp
-    dot_steps_n: 19002
-    dot_steps_e: 19002
+    dot_steps_n: 18002  # Absolute net steps per normal bead.
+    dot_steps_e: 18002  # Same nominal material for edge targets.
     # Used only when a YAML target provides volume_mm3; it overrides N/E steps.
     # Theoretical unit calibration: 64000 steps / (pi * 50^2 mm2 * 10 mm).
     # Do not use this conversion constant to tune extrusion. Adjust the source
@@ -46,8 +46,8 @@ print_yaml_periodic_fault_and_scan_sequence:
     print_accel_scale: 0.1
     dwell_s: 0.3
     print_publish_markers: true
-    print_axis_length: 0.05
-    print_axis_radius: 0.003
+    print_axis_length: 0.01
+    print_axis_radius: 0.002
     print_clear_markers_before: true
 
     # Active for print_mode=segments, or auto with segment YAML.
@@ -88,17 +88,17 @@ print_yaml_periodic_fault_and_scan_sequence:
     scan_clear_markers_before: true
     scan_clear_markers_after: true
     # Grid scan Z = highest printed target Z + grid_z_off.
-    scan_follow_printed_z: true
+    scan_follow_printed_z: false
 
     # Grid sweep parameters from scan_sequence_test.yaml.
-    grid_width: 0.40
-    grid_height: 0.40
+    grid_width: 0.30
+    grid_height: 0.30
     grid_center_x: 0.00
     grid_center_y: 0.83
     grid_center_z: -0.05
     grid_z_off: 0.50
-    grid_nx: 4
-    grid_ny: 4
+    grid_nx: 3
+    grid_ny: 3
     grid_row_major: false
     grid_use_tf_orientation: true
 
@@ -149,7 +149,7 @@ print_yaml_periodic_fault_and_scan_sequence:
     reconstruct_device: CPU:0
     reconstruct_request_timeout_s: 10.0
     wait_reconstruction_outputs: true
-    color_to_depth_wait_timeout_s: 60.0
+    color_to_depth_wait_timeout_s: 65.0
     tsdf_wait_timeout_s: 180.0
     update_world_mesh: true
     tsdf_center_crop_enable: true
@@ -166,4 +166,4 @@ print_yaml_periodic_fault_and_scan_sequence:
     # 0 disables periodic faults; 1 selects every bead.
     fault_every_n_beads: 5
     # Percentage removed from nominal net steps; 100 suppresses extrusion.
-    extrusion_reduction_pct: 25.0
+    extrusion_reduction_pct: 100.0
