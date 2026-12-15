@@ -464,11 +464,16 @@ No fault-region mesh is used.
 - `extrusion_reduction_pct: 25.0`: remove 25% of the selected bead's nominal
   net steps. At 100%, neither forward extrusion nor retract reaches hardware;
   the target motion remains.
+- `fault_initial_bead_count: 0`: completed targets before the first target in
+  a continuation YAML, including intentional zero-extrusion targets. Applied
+  only at startup; config reloads never reset the running count.
 
 The counter advances when a bead attempt is recorded, including failed motion
 and fully suppressed extrusion. Scans, previews, rescans and canceled prompts
-do not advance it. It continues across cycles and config reloads and starts at
-1 when a new sequence process starts; it does not resume a previous run's count.
+do not advance it. It continues across cycles and config reloads. A new process
+starts at `fault_initial_bead_count + 1` (default 1); continuation files must
+set the initial count explicitly. For example, a continuation from original
+index 162 uses count 162, so the next selected target is original index 164.
 Changing N keeps the current ordinal and selects future multiples of the new N.
 Runtime edits apply before each offline bead or before the next iterative batch.
 

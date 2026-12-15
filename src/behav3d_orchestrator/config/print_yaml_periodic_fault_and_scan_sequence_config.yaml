@@ -9,7 +9,7 @@ print_yaml_periodic_fault_and_scan_sequence:
     # segments: extrude along each start-to-end path; requires segment YAML.
     # auto: segments for segment YAML, otherwise dots.
     print_mode: dots
-    yaml_path: /home/lab/behav3d_ws/yaml/E01/targets_rule_based.yaml
+    yaml_path: /home/lab/behav3d_ws/yaml/E01/targets_rule_based_remaining_261214_114623.yaml
     frame_id: world
     # Reload before each bead/scan and after their ENTER confirmations.
     # Group size edits apply to the next group; target file/frame need a restart.
@@ -162,8 +162,10 @@ print_yaml_periodic_fault_and_scan_sequence:
     tsdf_param_update_timeout_s: 8.0
 
     # E02 B: reduce net extrusion on beads N, 2N, 3N...; no region mesh.
-    # Counts attempted targets across cycles; resets when this sequence restarts.
+    # Counts attempted targets across cycles, starting from fault_initial_bead_count.
     # 0 disables periodic faults; 1 selects every bead.
     fault_every_n_beads: 5
+    # Completed targets before this continuation; use 0 with the full goal.
+    fault_initial_bead_count: 162
     # Percentage removed from nominal net steps; 100 suppresses extrusion.
     extrusion_reduction_pct: 100.0

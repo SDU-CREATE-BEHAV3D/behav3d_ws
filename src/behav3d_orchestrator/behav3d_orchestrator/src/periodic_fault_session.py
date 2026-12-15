@@ -11,6 +11,7 @@ class PeriodicFaultSession:
         self.bead_count = 0
         self.every_n = 0
         self.reduction_pct = 0.0
+        self._configured = False
 
     def configure(self, cfg, *, config_path, frame_id):
         value = cfg["fault_every_n_beads"]
@@ -22,6 +23,19 @@ class PeriodicFaultSession:
         if not valid:
             raise ValueError("fault_every_n_beads must be an integer >= 0 (0 disables faults)")
         reduction = FaultSession._validate_reduction(cfg["extrusion_reduction_pct"])
+        value = cfg.get("fault_initial_bead_count", 0)
+        try:
+            initial_count = int(value)
+            valid = not isinstance(value, bool) and float(value) == initial_count and initial_count >= 0
+        except (TypeError, ValueError, OverflowError):
+            valid = False
+        if not valid:
+            raise ValueError("fault_initial_bead_count must be an integer >= 0")
+        # A continuation starts after the completed targets, including deliberate
+        # omissions. Per-bead config reloads must never reset the running count.
+        if not self._configured:
+            self.bead_count = initial_count
+            self._configured = True
         self.every_n, self.reduction_pct = every_n, reduction
 
     def _selected(self, bead_number):

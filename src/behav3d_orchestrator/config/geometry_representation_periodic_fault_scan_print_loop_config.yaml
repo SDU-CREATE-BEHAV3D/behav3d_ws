@@ -227,7 +227,7 @@ geometry_representation_periodic_fault_scan_print_loop:
     oriented_targets_enable: true
     oriented_tangent_sign: 1.0
     oriented_clamp_to_cone: true
-    oriented_cone_max_tilt_deg: 5.0  # Maximum tilt from +Z (cone semi-angle).
+    oriented_cone_max_tilt_deg: 15.0  # Maximum tilt from +Z (cone semi-angle).
     oriented_base_to_world_yaw_deg: 180.0
 
     # Segment print mode. Active when print_mode=segments,

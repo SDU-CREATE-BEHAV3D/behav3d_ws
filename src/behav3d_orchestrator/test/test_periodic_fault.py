@@ -117,6 +117,37 @@ def test_missing_extrusion_reply_keeps_actual_net_unknown(session):
     assert row['accepted_net_steps'] is None and row['volume_mm3'] is None
 
 
+@pytest.mark.parametrize('mode', ['dots', 'segments'])
+def test_continuation_keeps_original_fault_positions_and_manifest_numbers(session, tmp_path, mode):
+    cfg = dict(fault_every_n_beads=5, extrusion_reduction_pct=100,
+               fault_initial_bead_count=162)
+    session.fault_session.configure(cfg, config_path='', frame_id='world')
+    rows = []
+    for cycle, count in enumerate([10, 3]):
+        session.configure_bead_logging(tmp_path, f'resume/cycle_{cycle:04d}')
+        assert print_beads(session, count, mode)['ok']
+        rows.extend(attempts(session))
+        session.fault_session.configure(cfg, config_path='', frame_id='world')
+    assert [r['fault_bead_number'] for r in rows] == list(range(163, 176))
+    assert [r['fault_bead_number'] for r in rows if r['fault_selected']] == [165, 170, 175]
+    for row in rows:
+        net = 0 if row['fault_selected'] else 100
+        assert row['requested_net_steps'] == row['accepted_net_steps'] == net
+        assert row['accepted_retract_steps'] == (20 if net else 0)
+    assert session.fault_session.bead_count == 175
+
+
+@pytest.mark.parametrize('value', [-1, True, 2.5, None, float('inf'), 'bad'])
+def test_invalid_continuation_offset_preserves_running_state(session, value):
+    configure(session)
+    print_beads(session, 1)
+    with pytest.raises(ValueError, match='fault_initial_bead_count'):
+        session.fault_session.configure(dict(fault_every_n_beads=2, extrusion_reduction_pct=100,
+            fault_initial_bead_count=value), config_path='', frame_id='world')
+    assert (session.fault_session.bead_count, session.fault_session.every_n,
+            session.fault_session.reduction_pct) == (1, 5, 25)
+
+
 @pytest.mark.parametrize('key,value', [
     ('fault_every_n_beads', -1), ('fault_every_n_beads', 2.5),
     ('fault_every_n_beads', True), ('fault_every_n_beads', None),
